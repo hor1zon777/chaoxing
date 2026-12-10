@@ -82,6 +82,17 @@ impl TikuAi {
     /// 对应 Python AI._query()
     /// 根据题目类型构造不同的 system prompt，解析 JSON 输出
     pub async fn query(&self, title: &str, q_type: &str, options: &str) -> Option<String> {
+        self.query_with_feedback(title, q_type, options, None).await
+    }
+
+    /// 查询题目答案（支持注入上一轮章节检测的错题反馈）
+    pub async fn query_with_feedback(
+        &self,
+        title: &str,
+        q_type: &str,
+        options: &str,
+        feedback: Option<&[String]>,
+    ) -> Option<String> {
         // 去除选项字母前缀，防止大模型直接输出字母而非内容
         let re = option_letter_re();
         let cleaned_options: Vec<String> = options
@@ -116,6 +127,12 @@ impl TikuAi {
             format!("题目：{}", title)
         };
 
+        let mut messages = vec![serde_json::json!({ "role": "system", "content": system_prompt })];
+        if let Some(fb_text) = build_work_feedback_text(feedback) {
+            messages.push(serde_json::json!({ "role": "system", "content": fb_text }));
+        }
+        messages.push(serde_json::json!({ "role": "user", "content": user_content }));
+
         // 等待请求间隔
         self.wait_for_interval().await;
 
@@ -123,10 +140,7 @@ impl TikuAi {
         let url = format!("{}/chat/completions", self.endpoint.trim_end_matches('/'));
         let body = serde_json::json!({
             "model": self.model,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_content },
-            ],
+            "messages": messages,
         });
 
         let resp = match self
@@ -158,19 +172,8 @@ impl TikuAi {
             }
         };
 
-        // 提取回复内容（优先 content，推理模型回退到 reasoning_content）
-        let mut content = json["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-
-        if content.is_empty() {
-            content = json["choices"][0]["message"]["reasoning_content"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-        }
-
+        // 提取回复内容（content 有非空白正文时用正文，否则回退 reasoning_content）
+        let content = extract_message_answer_text(&json["choices"][0]["message"]);
         self.parse_ai_response(&content)
     }
 
@@ -179,11 +182,15 @@ impl TikuAi {
         // 移除可能的 Markdown JSON 包装
         let cleaned = remove_md_json_wrapper(content);
 
-        // 解析 JSON
+        // 解析 JSON（只记异常与长度，不把模型原文落盘，避免泄露题干/个人信息）
         let parsed: serde_json::Value = match serde_json::from_str(&cleaned) {
             Ok(v) => v,
             Err(e) => {
-                tracing::error!("无法解析大模型输出内容: {}, 原始: {}", e, content);
+                tracing::error!(
+                    "无法解析大模型输出内容: {}; 待解析文本长度 {} 字符",
+                    e,
+                    content.chars().count()
+                );
                 return None;
             }
         };
@@ -202,7 +209,10 @@ impl TikuAi {
                 Some(joined)
             }
         } else {
-            tracing::error!("大模型输出中缺少 Answer 字段: {}", content);
+            tracing::error!(
+                "无法解析大模型输出内容: 缺少 Answer 字段; 待解析文本长度 {} 字符",
+                content.chars().count()
+            );
             None
         }
     }
@@ -282,23 +292,14 @@ impl TikuAi {
             }
         };
 
-        let has_content = {
-            let content = json["choices"][0]["message"]["content"]
-                .as_str()
-                .unwrap_or("");
-            let reasoning = json["choices"][0]["message"]["reasoning_content"]
-                .as_str()
-                .unwrap_or("");
-            !content.is_empty() || !reasoning.is_empty()
-        };
+        let has_content = !extract_message_answer_text(&json["choices"][0]["message"])
+            .trim()
+            .is_empty();
 
         if has_content {
             tracing::info!("AI 大模型连接检查成功");
         } else {
-            tracing::error!(
-                "AI 大模型连接检查失败: 未收到响应，原始返回: {}",
-                serde_json::to_string(&json).unwrap_or_default()
-            );
+            tracing::error!("AI 大模型连接检查失败: 未收到响应");
         }
         has_content
     }
@@ -307,6 +308,39 @@ impl TikuAi {
     pub fn name(&self) -> &str {
         "AI大模型答题"
     }
+}
+
+/// 取出模型的回答正文
+///
+/// 对应 Python: message_answer_text()
+/// 推理型模型（thinking 模式）可能 message.content 为空或仅空白，
+/// 真正的答案只出现在 reasoning_content 里，这里做统一兜底。
+pub fn extract_message_answer_text(message: &serde_json::Value) -> String {
+    let content = message["content"].as_str().unwrap_or("");
+    if !content.trim().is_empty() {
+        return content.to_string();
+    }
+    message["reasoning_content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 将章节检测错误反馈转为提示词文本
+///
+/// 对应 Python: AI._build_work_feedback_text()
+pub fn build_work_feedback_text(feedback: Option<&[String]>) -> Option<String> {
+    let items = feedback?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        "你上一次作答的章节检测中有以下题目回答错误，请根据题目与正确答案仔细思考错因，纠正你的判断，本次作答务必保证每道题都正确：".to_string()
+    ];
+    for item in items {
+        lines.push(item.clone());
+    }
+    Some(lines.join("\n"))
 }
 
 /// 移除 Markdown JSON 代码块包装
@@ -347,6 +381,46 @@ mod tests {
         let ai = TikuAi::new("http://localhost", "key", "model", "", 0);
         let content = r#"{"Answer": ["选项A内容"]}"#;
         assert_eq!(ai.parse_ai_response(content), Some("选项A内容".to_string()));
+    }
+
+    #[test]
+    fn test_extract_message_answer_text_fallback_to_reasoning() {
+        let msg_content = serde_json::json!({
+            "content": "{\"Answer\": [\"A\"]}",
+            "reasoning_content": "thinking"
+        });
+        assert_eq!(
+            extract_message_answer_text(&msg_content),
+            "{\"Answer\": [\"A\"]}"
+        );
+
+        let msg_whitespace = serde_json::json!({
+            "content": "   \n\t ",
+            "reasoning_content": "{\"Answer\": [\"B\"]}"
+        });
+        assert_eq!(
+            extract_message_answer_text(&msg_whitespace),
+            "{\"Answer\": [\"B\"]}"
+        );
+
+        let msg_null = serde_json::json!({
+            "content": null,
+            "reasoning_content": "{\"Answer\": [\"C\"]}"
+        });
+        assert_eq!(
+            extract_message_answer_text(&msg_null),
+            "{\"Answer\": [\"C\"]}"
+        );
+    }
+
+    #[test]
+    fn test_build_work_feedback_text() {
+        assert!(build_work_feedback_text(None).is_none());
+        assert!(build_work_feedback_text(Some(&[])).is_none());
+        let fb = vec!["- 题目：1+1\n  正确答案：2".to_string()];
+        let text = build_work_feedback_text(Some(&fb)).unwrap();
+        assert!(text.contains("上一次作答的章节检测"));
+        assert!(text.contains("正确答案：2"));
     }
 
     #[test]

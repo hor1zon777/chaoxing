@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::api::client::HttpClient;
+use crate::api::work::WorkRetryConfig;
 use crate::error::AppError;
 use crate::models::chapter::ChapterPoint;
 use crate::models::course::CoursePointSelection;
@@ -47,7 +48,9 @@ impl TaskScheduler {
         point_selections: &[CoursePointSelection],
         speed: f64,
         notopen_action: &str,
+        retry_interval: f64,
         tiku: Option<Arc<TikuManager>>,
+        work_retry: WorkRetryConfig,
         tasks_per_chapter: u32,
         chapters_per_course: u32,
         event_tx: &mpsc::UnboundedSender<TaskEvent>,
@@ -64,7 +67,9 @@ impl TaskScheduler {
                 point_selections,
                 speed,
                 notopen_action,
+                retry_interval,
                 tiku,
+                work_retry,
                 tasks_per_chapter,
                 event_tx,
             )
@@ -79,7 +84,9 @@ impl TaskScheduler {
                 point_selections,
                 speed,
                 notopen_action,
+                retry_interval,
                 tiku,
+                work_retry,
                 tasks_per_chapter,
                 chapter_concurrency,
                 event_tx,
@@ -112,7 +119,9 @@ impl TaskScheduler {
         point_selections: &[CoursePointSelection],
         speed: f64,
         notopen_action: &str,
+        retry_interval: f64,
         tiku: Option<Arc<TikuManager>>,
+        work_retry: WorkRetryConfig,
         tasks_per_chapter: u32,
         event_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<(), AppError> {
@@ -138,7 +147,9 @@ impl TaskScheduler {
                 point_selections,
                 speed,
                 notopen_action,
+                retry_interval,
                 tiku.as_ref(),
+                work_retry,
                 tasks_per_chapter,
                 event_tx,
                 &self.is_running,
@@ -166,7 +177,9 @@ impl TaskScheduler {
         point_selections: &[CoursePointSelection],
         speed: f64,
         notopen_action: &str,
+        retry_interval: f64,
         tiku: Option<Arc<TikuManager>>,
+        work_retry: WorkRetryConfig,
         tasks_per_chapter: u32,
         chapter_concurrency: usize,
         event_tx: &mpsc::UnboundedSender<TaskEvent>,
@@ -231,7 +244,9 @@ impl TaskScheduler {
                     &point_selections_t,
                     speed,
                     &notopen_action_t,
+                    retry_interval,
                     tiku_t.as_ref(),
+                    work_retry,
                     tasks_per_chapter,
                     &event_tx_t,
                     &is_running_t,
@@ -262,7 +277,9 @@ async fn process_one_chapter(
     point_selections: &[CoursePointSelection],
     speed: f64,
     notopen_action: &str,
+    retry_interval: f64,
     tiku: Option<&Arc<TikuManager>>,
+    work_retry: WorkRetryConfig,
     tasks_per_chapter: u32,
     event_tx: &mpsc::UnboundedSender<TaskEvent>,
     is_running: &Arc<AtomicBool>,
@@ -283,6 +300,12 @@ async fn process_one_chapter(
         job_count: selected_job_count,
     });
 
+    let wait_secs = if retry_interval.is_finite() && retry_interval > 0.0 {
+        retry_interval
+    } else {
+        1.0
+    };
+
     let mut attempt = 0u32;
     let result = loop {
         attempt += 1;
@@ -295,6 +318,7 @@ async fn process_one_chapter(
             point_selection,
             speed,
             tiku,
+            work_retry,
             tasks_per_chapter,
             Some(event_tx),
             is_running,
@@ -313,7 +337,7 @@ async fn process_one_chapter(
                 attempt,
                 max_attempts: MAX_RETRIES,
             });
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            tokio::time::sleep(std::time::Duration::from_secs_f64(wait_secs)).await;
             if !is_running.load(Ordering::SeqCst) {
                 break ChapterResult::Cancelled;
             }

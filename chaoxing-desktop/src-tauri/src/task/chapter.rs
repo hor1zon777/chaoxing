@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::api::client::HttpClient;
+use crate::api::work::WorkRetryConfig;
 use crate::api::{course_card, empty_page};
 use crate::error::AppError;
 use crate::models::chapter::ChapterPoint;
@@ -49,6 +50,7 @@ pub async fn process_chapter(
     point_selection: Option<&CoursePointSelection>,
     speed: f64,
     tiku: Option<&Arc<TikuManager>>,
+    work_retry: WorkRetryConfig,
     tasks_per_chapter: u32,
     event_tx: Option<&tokio::sync::mpsc::UnboundedSender<TaskEvent>>,
     is_running: &Arc<AtomicBool>,
@@ -56,14 +58,11 @@ pub async fn process_chapter(
 ) -> ChapterResult {
     tracing::info!("当前章节: {}", point.title);
 
-    if point.has_finished {
-        tracing::info!("章节已完成: {}", point.title);
-        return ChapterResult::Success;
-    }
-
     let delay = rand::thread_rng().gen_range(0.0..0.2);
     tokio::time::sleep(Duration::from_secs_f64(delay)).await;
 
+    // 注意: 不依赖章节列表的 has_finished 标记(它只表示"访问过"，不代表作业已提交)。
+    // 始终拉取任务卡片并以过滤后的未完成任务列表作为可靠信号。
     let (jobs, job_info) =
         match course_card::get_job_list(client, course_id, clazz_id, &point.id, cpi).await {
             Ok(r) => r,
@@ -91,6 +90,10 @@ pub async fn process_chapter(
     };
 
     if filtered_jobs.is_empty() {
+        if point.has_finished {
+            tracing::info!("章节已完成所有任务点: {}", point.title);
+            return ChapterResult::Success;
+        }
         let _ = empty_page::study_emptypage(client, course_id, clazz_id, &point.id, cpi).await;
         return ChapterResult::Success;
     }
@@ -109,6 +112,7 @@ pub async fn process_chapter(
             &job_info,
             speed,
             tiku.map(Arc::as_ref),
+            work_retry,
             event_tx,
             is_running,
             is_paused,
@@ -125,6 +129,7 @@ pub async fn process_chapter(
             job_info,
             speed,
             tiku.cloned(),
+            work_retry,
             concurrency,
             event_tx,
             is_running,
@@ -146,6 +151,7 @@ async fn run_jobs_serial(
     job_info: &JobInfo,
     speed: f64,
     tiku: Option<&TikuManager>,
+    work_retry: WorkRetryConfig,
     event_tx: Option<&tokio::sync::mpsc::UnboundedSender<TaskEvent>>,
     is_running: &Arc<AtomicBool>,
     is_paused: &Arc<AtomicBool>,
@@ -167,6 +173,7 @@ async fn run_jobs_serial(
             job_info,
             speed,
             tiku,
+            work_retry,
             event_tx,
             is_running,
             is_paused,
@@ -203,6 +210,7 @@ async fn run_jobs_parallel(
     job_info: JobInfo,
     speed: f64,
     tiku: Option<Arc<TikuManager>>,
+    work_retry: WorkRetryConfig,
     concurrency: usize,
     event_tx: Option<&tokio::sync::mpsc::UnboundedSender<TaskEvent>>,
     is_running: &Arc<AtomicBool>,
@@ -278,6 +286,7 @@ async fn run_jobs_parallel(
                 &job_info,
                 speed,
                 tiku_ref,
+                work_retry,
                 event_tx_clone.as_ref(),
                 &is_running_t,
                 &is_paused_t,

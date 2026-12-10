@@ -49,6 +49,17 @@ impl TikuSiliconFlow {
     /// 对应 Python SiliconFlow._query()
     /// system prompt 与 Python 版完全一致
     pub async fn query(&self, title: &str, q_type: &str, options: &str) -> Option<String> {
+        self.query_with_feedback(title, q_type, options, None).await
+    }
+
+    /// 查询题目答案（支持章节检测错题反馈）
+    pub async fn query_with_feedback(
+        &self,
+        title: &str,
+        q_type: &str,
+        options: &str,
+        feedback: Option<&[String]>,
+    ) -> Option<String> {
         // 构造系统提示词（与 Python 完全一致）
         let system_prompt = match q_type {
             "single" => {
@@ -69,15 +80,18 @@ impl TikuSiliconFlow {
             }
         };
 
+        let mut messages = vec![serde_json::json!({ "role": "system", "content": system_prompt })];
+        if let Some(fb_text) = super::ai::build_work_feedback_text(feedback) {
+            messages.push(serde_json::json!({ "role": "system", "content": fb_text }));
+        }
+        messages.push(serde_json::json!({ "role": "user", "content": format!("题目：{}\n选项：{}", title, options) }));
+
         // 等待请求间隔
         self.wait_for_interval().await;
 
         let body = serde_json::json!({
             "model": self.model_name,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": format!("题目：{}\n选项：{}", title, options) },
-            ],
+            "messages": messages,
             "stream": false,
             "max_tokens": 4096,
             "temperature": 0.7,
@@ -120,11 +134,8 @@ impl TikuSiliconFlow {
             }
         };
 
-        let content = json["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or("");
-
-        self.parse_response(content)
+        let content = super::ai::extract_message_answer_text(&json["choices"][0]["message"]);
+        self.parse_response(&content)
     }
 
     /// 解析 AI 响应
@@ -134,7 +145,11 @@ impl TikuSiliconFlow {
         let parsed: serde_json::Value = match serde_json::from_str(&cleaned) {
             Ok(v) => v,
             Err(e) => {
-                tracing::error!("硅基流动: 无法解析输出内容: {}, 原始: {}", e, content);
+                tracing::error!(
+                    "硅基流动: 无法解析输出内容: {}; 待解析文本长度 {} 字符",
+                    e,
+                    content.chars().count()
+                );
                 return None;
             }
         };
@@ -152,7 +167,10 @@ impl TikuSiliconFlow {
                 Some(joined)
             }
         } else {
-            tracing::error!("硅基流动: 输出中缺少 Answer 字段: {}", content);
+            tracing::error!(
+                "硅基流动: 输出中缺少 Answer 字段; 待解析文本长度 {} 字符",
+                content.chars().count()
+            );
             None
         }
     }
@@ -195,7 +213,7 @@ impl TikuSiliconFlow {
                 { "role": "user", "content": "你好，请回答：1+1 等于几？只回答数字。" }
             ],
             "stream": false,
-            "max_tokens": 10,
+            "max_tokens": 200,
             "temperature": 0.7,
             "top_p": 0.7,
             "response_format": { "type": "text" },
@@ -230,10 +248,9 @@ impl TikuSiliconFlow {
             }
         };
 
-        let has_content = json["choices"][0]["message"]["content"]
-            .as_str()
-            .map(|s| !s.is_empty())
-            .unwrap_or(false);
+        let has_content = !super::ai::extract_message_answer_text(&json["choices"][0]["message"])
+            .trim()
+            .is_empty();
 
         if has_content {
             tracing::info!("硅基流动连接检查成功");

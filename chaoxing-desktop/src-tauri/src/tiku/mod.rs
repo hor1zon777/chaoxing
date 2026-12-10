@@ -61,25 +61,45 @@ pub struct QueryResult {
 
 /// 题库提供者 enum 分发
 ///
-/// 与 notification::NotificationProvider 模式一致
+/// 与 notification::NotificationProvider 模式一致，支持多题库按顺序回退
 pub enum TikuProvider {
     Yanxi(yanxi::TikuYanxi),
     Like(like::TikuLike),
     Adapter(adapter::TikuAdapter),
     Ai(ai::TikuAi),
     SiliconFlow(siliconflow::TikuSiliconFlow),
+    Fallback(Vec<TikuProvider>),
     Disabled,
 }
 
 impl TikuProvider {
-    /// 分发查询到具体实现
+    /// 分发查询到具体实现（不带错题反馈）
     pub async fn query(&self, title: &str, q_type: &str, options: &str) -> Option<String> {
+        self.query_with_feedback(title, q_type, options, None).await
+    }
+
+    /// 分发查询到具体实现（支持章节检测错题反馈）
+    pub async fn query_with_feedback(
+        &self,
+        title: &str,
+        q_type: &str,
+        options: &str,
+        feedback: Option<&[String]>,
+    ) -> Option<String> {
         match self {
             Self::Yanxi(t) => t.query(title, q_type, options).await,
             Self::Like(t) => t.query(title, q_type, options).await,
             Self::Adapter(t) => t.query(title, q_type, options).await,
-            Self::Ai(t) => t.query(title, q_type, options).await,
-            Self::SiliconFlow(t) => t.query(title, q_type, options).await,
+            Self::Ai(t) => t.query_with_feedback(title, q_type, options, feedback).await,
+            Self::SiliconFlow(t) => t.query_with_feedback(title, q_type, options, feedback).await,
+            Self::Fallback(providers) => {
+                for p in providers {
+                    if let Some(ans) = Box::pin(p.query_with_feedback(title, q_type, options, feedback)).await {
+                        return Some(ans);
+                    }
+                }
+                None
+            }
             Self::Disabled => None,
         }
     }
@@ -92,6 +112,7 @@ impl TikuProvider {
             Self::Adapter(t) => t.name(),
             Self::Ai(t) => t.name(),
             Self::SiliconFlow(t) => t.name(),
+            Self::Fallback(_) => "多题库回退",
             Self::Disabled => "已禁用",
         }
     }
@@ -101,7 +122,85 @@ impl TikuProvider {
         match self {
             Self::Ai(t) => t.check_connection().await,
             Self::SiliconFlow(t) => t.check_connection().await,
+            Self::Fallback(providers) => {
+                for p in providers {
+                    if !Box::pin(p.check_connection()).await {
+                        return false;
+                    }
+                }
+                true
+            }
             _ => true,
+        }
+    }
+
+    /// 初始化（LIKE 知识库需要获取余额）
+    pub async fn init(&self) {
+        match self {
+            Self::Like(like) => like.init().await,
+            Self::Fallback(providers) => {
+                for p in providers {
+                    Box::pin(p.init()).await;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build_single_provider(name: &str, config: &AppConfig) -> TikuProvider {
+    match name.trim().to_lowercase().as_str() {
+        "yanxi" | "tikuyanxi" => TikuProvider::Yanxi(yanxi::TikuYanxi::new(&config.tiku_tokens)),
+        "like" | "tikulike" => TikuProvider::Like(like::TikuLike::new(
+            &config.tiku_tokens,
+            config.like_search,
+            config.like_vision,
+            &config.like_model,
+            config.like_retry,
+            config.like_retry_times,
+        )),
+        "adapter" | "tikuadapter" => {
+            TikuProvider::Adapter(adapter::TikuAdapter::new(&config.tiku_adapter_url))
+        }
+        "ai" => {
+            if config.ai_endpoint.trim().is_empty() || config.ai_key.trim().is_empty() {
+                tracing::error!(
+                    "AI 题库配置不完整 (endpoint={}, key已设置={})，请填写 API 端点和 Key",
+                    config.ai_endpoint.trim(),
+                    !config.ai_key.trim().is_empty()
+                );
+                TikuProvider::Disabled
+            } else {
+                tracing::info!(
+                    "启用 AI 大模型题库: endpoint={}, model={}",
+                    config.ai_endpoint.trim(),
+                    config.ai_model.trim()
+                );
+                TikuProvider::Ai(ai::TikuAi::new(
+                    &config.ai_endpoint,
+                    &config.ai_key,
+                    &config.ai_model,
+                    &config.ai_proxy,
+                    config.ai_min_interval,
+                ))
+            }
+        }
+        "siliconflow" => {
+            if config.siliconflow_key.trim().is_empty() {
+                tracing::error!("SiliconFlow 题库配置不完整，请填写 Key");
+                TikuProvider::Disabled
+            } else {
+                TikuProvider::SiliconFlow(siliconflow::TikuSiliconFlow::new(
+                    &config.siliconflow_endpoint,
+                    &config.siliconflow_key,
+                    &config.siliconflow_model,
+                    config.ai_min_interval,
+                ))
+            }
+        }
+        other => {
+            tracing::error!("未知题库提供者: {}，已忽略", other);
+            TikuProvider::Disabled
         }
     }
 }
@@ -131,59 +230,23 @@ impl TikuManager {
         let provider = if disabled {
             TikuProvider::Disabled
         } else {
-            match provider_name.to_lowercase().as_str() {
-                "yanxi" | "tikuyanxi" => TikuProvider::Yanxi(yanxi::TikuYanxi::new(&config.tiku_tokens)),
-                "like" | "tikulike" => TikuProvider::Like(like::TikuLike::new(
-                    &config.tiku_tokens,
-                    config.like_search,
-                    config.like_vision,
-                    &config.like_model,
-                    config.like_retry,
-                    config.like_retry_times,
-                )),
-                "adapter" | "tikuadapter" => {
-                    TikuProvider::Adapter(adapter::TikuAdapter::new(&config.tiku_adapter_url))
-                }
-                "ai" => {
-                    // 验证 AI 配置完整
-                    if config.ai_endpoint.trim().is_empty() || config.ai_key.trim().is_empty() {
-                        tracing::error!(
-                            "AI 题库配置不完整 (endpoint={}, key已设置={})，请填写 API 端点和 Key",
-                            config.ai_endpoint.trim(),
-                            !config.ai_key.trim().is_empty()
-                        );
-                        TikuProvider::Disabled
-                    } else {
-                        tracing::info!(
-                            "启用 AI 大模型题库: endpoint={}, model={}",
-                            config.ai_endpoint.trim(),
-                            config.ai_model.trim()
-                        );
-                        TikuProvider::Ai(ai::TikuAi::new(
-                            &config.ai_endpoint,
-                            &config.ai_key,
-                            &config.ai_model,
-                            &config.ai_proxy,
-                            config.ai_min_interval,
-                        ))
-                    }
-                }
-                "siliconflow" => {
-                    if config.siliconflow_key.trim().is_empty() {
-                        tracing::error!("SiliconFlow 题库配置不完整，请填写 Key");
-                        TikuProvider::Disabled
-                    } else {
-                        TikuProvider::SiliconFlow(siliconflow::TikuSiliconFlow::new(
-                            &config.siliconflow_endpoint,
-                            &config.siliconflow_key,
-                            &config.siliconflow_model,
-                            config.ai_min_interval,
-                        ))
-                    }
-                }
-                other => {
-                    tracing::error!("未知题库提供者: {}，题库功能已禁用", other);
-                    TikuProvider::Disabled
+            let names: Vec<&str> = provider_name
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if names.len() <= 1 {
+                build_single_provider(provider_name, config)
+            } else {
+                let providers: Vec<TikuProvider> = names
+                    .into_iter()
+                    .map(|n| build_single_provider(n, config))
+                    .filter(|p| !matches!(p, TikuProvider::Disabled))
+                    .collect();
+                match providers.len() {
+                    0 => TikuProvider::Disabled,
+                    1 => providers.into_iter().next().unwrap(),
+                    _ => TikuProvider::Fallback(providers),
                 }
             }
         };
@@ -227,6 +290,17 @@ impl TikuManager {
     /// 对应 Python Tiku.query()
     /// 流程：预处理标题 -> 查缓存 -> 查题库 -> 验证答案 -> 缓存
     pub async fn query(&self, q_title: &str, q_type: &str, options: &str) -> QueryResult {
+        self.query_with_feedback(q_title, q_type, options, None).await
+    }
+
+    /// 查询题目答案（支持章节检测错误反馈；存在反馈时跳过缓存以便大模型参考错因重新作答）
+    pub async fn query_with_feedback(
+        &self,
+        q_title: &str,
+        q_type: &str,
+        options: &str,
+        feedback: Option<&[String]>,
+    ) -> QueryResult {
         if self.disabled {
             return QueryResult {
                 answer: None,
@@ -238,17 +312,54 @@ impl TikuManager {
         let title = preprocess_title(q_title);
         tracing::debug!("原始标题: {} -> 处理后: {}", q_title, title);
 
-        // 先查缓存
-        if let Some(cached) = self.cache.get(&title).await {
-            tracing::info!("从缓存中获取答案: {} -> {}", title, cached);
+        let skip_cache = feedback.is_some_and(|f| !f.is_empty());
+
+        // 先查缓存（重做模式跳过缓存）
+        if !skip_cache {
+            if let Some(cached) = self.cache.get(&title).await {
+                tracing::info!("从缓存中获取答案: {} -> {}", title, cached);
+                return QueryResult {
+                    answer: Some(cached.trim().to_string()),
+                    source: "cache".to_string(),
+                };
+            }
+        }
+
+        // 多题库回退时逐个查询并单独校验，任一子题库类型不符则继续回退下一个
+        if let TikuProvider::Fallback(ref providers) = self.provider {
+            for provider in providers {
+                if let Some(raw) = provider
+                    .query_with_feedback(&title, q_type, options, feedback)
+                    .await
+                {
+                    let answer = raw.trim().to_string();
+                    tracing::info!("从{}获取答案: {} -> {}", provider.name(), title, answer);
+                    if answer_check::check_answer(&answer, q_type, &self.true_list, &self.false_list) {
+                        self.cache.set(&title, &answer).await;
+                        return QueryResult {
+                            answer: Some(answer),
+                            source: "tiku".to_string(),
+                        };
+                    } else {
+                        tracing::info!(
+                            "从{}获取到的答案类型与题目类型不符，继续尝试下一个题库",
+                            provider.name()
+                        );
+                    }
+                }
+            }
+            tracing::error!("从多题库回退获取答案失败: {}", title);
             return QueryResult {
-                answer: Some(cached.trim().to_string()),
-                source: "cache".to_string(),
+                answer: None,
+                source: "none".to_string(),
             };
         }
 
-        // 查题库
-        let result = self.provider.query(&title, q_type, options).await;
+        // 单题库查询
+        let result = self
+            .provider
+            .query_with_feedback(&title, q_type, options, feedback)
+            .await;
         if let Some(ref answer) = result {
             let answer = answer.trim().to_string();
             tracing::info!(
@@ -284,21 +395,20 @@ impl TikuManager {
     /// 判断题答案选择
     ///
     /// 对应 Python Tiku.judgement_select()
-    /// 将获取到的答案与 true_list / false_list 比对，返回布尔值
+    /// 将获取到的答案与内置词表及 true_list / false_list 比对，返回布尔值
     pub fn judgement_select(&self, answer: &str) -> bool {
-        let a = answer.trim();
-        if self.true_list.iter().any(|t| t == a) {
-            return true;
+        match answer_check::check_judgement(answer, &self.true_list, &self.false_list) {
+            1 => true,
+            0 => false,
+            _ => {
+                // 无法判断，随机选择
+                tracing::error!(
+                    "无法判断答案 -> {} 对应的是正确还是错误，本次将随机选择",
+                    answer
+                );
+                rand::random()
+            }
         }
-        if self.false_list.iter().any(|f| f == a) {
-            return false;
-        }
-        // 无法判断，随机选择
-        tracing::error!(
-            "无法判断答案 -> {} 对应的是正确还是错误，本次将随机选择",
-            answer
-        );
-        rand::random()
     }
 
     /// 获取提交参数
@@ -320,9 +430,7 @@ impl TikuManager {
 
     /// 初始化（LIKE 知识库需要获取余额）
     pub async fn init(&self) {
-        if let TikuProvider::Like(ref like) = self.provider {
-            like.init().await;
-        }
+        self.provider.init().await;
     }
 }
 

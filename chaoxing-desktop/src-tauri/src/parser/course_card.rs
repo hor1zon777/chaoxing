@@ -92,14 +92,6 @@ fn process_attachment_cards(cards: &[Value]) -> Vec<Job> {
     for card in cards {
         let is_completed = card.get("isPassed").and_then(|v| v.as_bool()).unwrap_or(false);
 
-        // 处理无 job 字段的特殊任务
-        if card.get("job").is_none() || card.get("job") == Some(&Value::Null) {
-            if let Some(read_job) = process_read_task(card, is_completed) {
-                job_list.push(read_job);
-            }
-            continue;
-        }
-
         // 清理 otherInfo 字段中的无效参数（保留第一个 & 之前的部分）
         let other_info = card
             .get("otherInfo")
@@ -109,6 +101,20 @@ fn process_attachment_cards(cards: &[Value]) -> Vec<Job> {
             .next()
             .unwrap_or("")
             .to_string();
+
+        // 处理无 job 字段的特殊任务
+        if card.get("job").is_none() || card.get("job") == Some(&Value::Null) {
+            // 部分课程的作业(workid)卡片没有 job 字段，作业ID藏在 property._jobid 中。
+            // 若不处理，这类作业会在解析阶段被丢弃，导致章节"标记已完成但作业从未提交"。
+            if json_str(card, "type").eq_ignore_ascii_case("workid") {
+                job_list.push(process_work_task(card, &other_info, is_completed));
+                continue;
+            }
+            if let Some(read_job) = process_read_task(card, is_completed) {
+                job_list.push(read_job);
+            }
+            continue;
+        }
 
         // 多维度判断任务类型
         let card_type = json_str(card, "type").to_lowercase();
@@ -285,9 +291,20 @@ fn process_work_task(card: &Value, other_info: &str, is_completed: bool) -> Job 
         "章节检测".to_string()
     };
 
+    // 作业ID通常在 card["jobid"]，但部分课程（无 job 字段的卡片）藏在 property 中：
+    // _jobid = "work-<workid>"，workid 为纯ID。优先用带 work- 前缀的 _jobid。
+    let jobid = [
+        json_str(card, "jobid"),
+        json_str(&property, "_jobid"),
+        json_str(&property, "workid"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+
     Job {
         job_type: JobType::Work,
-        jobid: json_str(card, "jobid"),
+        jobid,
         is_completed,
         name,
         otherinfo: other_info.to_string(),
@@ -450,6 +467,37 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].job_type, JobType::Read);
         assert_eq!(jobs[0].name, "阅读材料");
+    }
+
+    #[test]
+    fn test_parse_work_task_without_job_field_uses_property_jobid() {
+        let html = r#"
+        <script>
+        mArg = {"attachments":[{"type":"workid","mid":"m002","aid":"a002","otherInfo":"winfo&extra","enc":"wenc2","property":{"title":"第一章作业","_jobid":"work-9988","workid":"9988"}}],"defaults":{}};
+        </script>
+        "#;
+
+        let (jobs, _) = parse_course_card(html).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_type, JobType::Work);
+        assert_eq!(jobs[0].jobid, "work-9988");
+        assert_eq!(jobs[0].otherinfo, "winfo");
+        assert_eq!(jobs[0].enc, "wenc2");
+        assert!(!jobs[0].is_completed);
+    }
+
+    #[test]
+    fn test_parse_work_task_fallback_to_property_workid() {
+        let html = r#"
+        <script>
+        mArg = {"attachments":[{"type":"workid","mid":"m003","property":{"workid":"7766"}}],"defaults":{}};
+        </script>
+        "#;
+
+        let (jobs, _) = parse_course_card(html).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_type, JobType::Work);
+        assert_eq!(jobs[0].jobid, "7766");
     }
 
     #[test]

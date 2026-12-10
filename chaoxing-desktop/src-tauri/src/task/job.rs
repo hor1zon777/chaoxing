@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::api::client::HttpClient;
+use crate::api::work::WorkRetryConfig;
 use crate::api::{document, read, video, work};
 use crate::error::AppError;
 use crate::models::events::TaskEvent;
@@ -23,6 +24,7 @@ use crate::tiku::TikuManager;
 /// - Read: 阅读任务
 /// - Work: 章节检测（答题）
 /// - Live: 直播任务
+#[allow(clippy::too_many_arguments)]
 pub async fn process_job(
     client: &HttpClient,
     course_id: &str,
@@ -32,6 +34,7 @@ pub async fn process_job(
     job_info: &JobInfo,
     speed: f64,
     tiku: Option<&TikuManager>,
+    work_retry: WorkRetryConfig,
     event_tx: Option<&tokio::sync::mpsc::UnboundedSender<TaskEvent>>,
     is_running: &Arc<AtomicBool>,
     is_paused: &Arc<AtomicBool>,
@@ -100,8 +103,18 @@ pub async fn process_job(
             tracing::info!("识别到章节检测: {}", job.name);
             match tiku {
                 Some(tiku_mgr) => {
-                    work::study_work(client, course_id, clazz_id, cpi, job, job_info, tiku_mgr, event_tx)
-                        .await
+                    work::study_work(
+                        client,
+                        course_id,
+                        clazz_id,
+                        cpi,
+                        job,
+                        job_info,
+                        tiku_mgr,
+                        work_retry,
+                        event_tx,
+                    )
+                    .await
                 }
                 None => {
                     tracing::info!("题库未配置，跳过章节检测");

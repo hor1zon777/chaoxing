@@ -214,7 +214,14 @@ async fn fetch_video_info(
         .as_str()
         .unwrap_or("")
         .to_string();
-    let duration = video_info["duration"].as_u64().unwrap_or(0);
+    let Some(duration) = video_info.get("duration").and_then(|v| v.as_u64()) else {
+        tracing::error!("视频状态缺少 duration 字段");
+        return Ok(None);
+    };
+    if dtoken.is_empty() {
+        tracing::error!("视频状态缺少 dtoken 字段");
+        return Ok(None);
+    }
 
     Ok(Some((dtoken, duration, video_info)))
 }
@@ -246,7 +253,7 @@ pub async fn study_video(
     let referer = media_referer(media_type);
 
     // 1. 获取视频信息
-    let (dtoken, duration, _video_info) =
+    let (dtoken, mut duration, _video_info) =
         match fetch_video_info(client, &job.objectid, &fid, referer).await? {
             Some(info) => info,
             None => return Ok(StudyResult::Error),
@@ -329,12 +336,19 @@ pub async fn study_video(
                 let retry_delay = rand::thread_rng().gen_range(2.0..4.0);
                 tokio::time::sleep(Duration::from_secs_f64(retry_delay)).await;
 
-                if let Ok(Some((new_dtoken, _, _))) =
+                if let Ok(Some((new_dtoken, new_duration, refreshed_meta))) =
                     fetch_video_info(client, &job.objectid, &fid, referer).await
                 {
                     current_dtoken = new_dtoken;
+                    duration = new_duration;
+                    if let Some(refreshed_play) = refreshed_meta.get("playTime").and_then(|v| v.as_u64()) {
+                        play_time = refreshed_play.min(duration);
+                    }
+                    continue;
+                } else {
+                    tracing::error!("会话恢复失败，刷新后的视频元数据缺少必要字段 (dtoken, duration)");
+                    return Ok(StudyResult::Error);
                 }
-                continue;
             } else if status != 200 {
                 return Ok(StudyResult::Error);
             }
@@ -382,12 +396,19 @@ pub async fn study_video(
                 let retry_delay = rand::thread_rng().gen_range(2.0..4.0);
                 tokio::time::sleep(Duration::from_secs_f64(retry_delay)).await;
 
-                if let Ok(Some((new_dtoken, _, _))) =
+                if let Ok(Some((new_dtoken, new_duration, refreshed_meta))) =
                     fetch_video_info(client, &job.objectid, &fid, referer).await
                 {
                     current_dtoken = new_dtoken;
+                    duration = new_duration;
+                    if let Some(refreshed_play) = refreshed_meta.get("playTime").and_then(|v| v.as_u64()) {
+                        play_time = refreshed_play.min(duration);
+                    }
+                    continue;
+                } else {
+                    tracing::error!("会话恢复失败，刷新后的视频元数据缺少必要字段 (dtoken, duration)");
+                    return Ok(StudyResult::Error);
                 }
-                continue;
             } else if status != 200 {
                 return Ok(StudyResult::Error);
             }

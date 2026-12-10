@@ -107,6 +107,32 @@ pub async fn import_ini(
             config.chapters_per_course = parsed.clamp(1, 8);
         }
     }
+    if let Some(v) = ini.get("common", "retry_interval") {
+        if let Ok(parsed) = v.parse::<f64>() {
+            if parsed.is_finite() && parsed > 0.0 {
+                config.retry_interval = parsed;
+            }
+        }
+    }
+    if let Some(v) = ini.get("common", "auto_sign") {
+        config.auto_sign = parse_ini_bool(&v);
+    }
+    if let Some(v) = ini.get("common", "work_redo_enabled") {
+        config.work_redo_enabled = parse_ini_bool(&v);
+    }
+    if let Some(v) = ini.get("common", "work_max_retries") {
+        if let Ok(parsed) = v.parse::<u32>() {
+            config.work_max_retries = parsed.max(1);
+        }
+    }
+    if let Some(v) = ini.get("common", "add_learning_count") {
+        config.add_learning_count = parse_ini_bool(&v);
+    }
+    if let Some(v) = ini.get("common", "target_count") {
+        if let Ok(parsed) = v.parse::<u32>() {
+            config.target_count = parsed;
+        }
+    }
 
     // [tiku] section
     if let Some(v) = ini.get("tiku", "provider") {
@@ -196,4 +222,11 @@ pub async fn import_ini(
 
     tracing::info!("INI 配置已导入并保存");
     Ok(config)
+}
+
+fn parse_ini_bool(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "on"
+    )
 }

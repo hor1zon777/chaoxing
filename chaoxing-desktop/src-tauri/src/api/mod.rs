@@ -11,3 +11,4 @@ pub mod live;
 pub mod captcha;
 pub mod work;
 pub mod topic;
+pub mod sign;

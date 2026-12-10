@@ -91,6 +91,7 @@ pub fn run() {
             commands::task::pause_tasks,
             commands::task::resume_tasks,
             commands::task::cancel_tasks,
+            commands::task::sign_in_course,
             commands::notification::test_notification,
             commands::notification::send_notification,
             commands::config::get_config,

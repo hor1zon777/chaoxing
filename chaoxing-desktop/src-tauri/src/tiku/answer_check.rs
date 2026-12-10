@@ -100,11 +100,31 @@ fn check_completion(answer: &str) -> bool {
 /// 对应 Python: check_judgement()
 /// 返回: 1=true, 0=false, -1=无法判断
 pub fn check_judgement(answer: &str, true_list: &[String], false_list: &[String]) -> i32 {
-    let a = answer.trim();
-    if true_list.iter().any(|t| t == a) {
+    const BUILTIN_TRUE: &[&str] = &["true", "t", "1", "对", "正确", "√", "是", "yes", "y"];
+    const BUILTIN_FALSE: &[&str] = &[
+        "false",
+        "f",
+        "0",
+        "错",
+        "错误",
+        "×",
+        "x",
+        "否",
+        "no",
+        "n",
+        "不对",
+        "不正确",
+    ];
+
+    let val = answer.trim().to_lowercase();
+    if BUILTIN_TRUE.contains(&val.as_str())
+        || true_list.iter().any(|t| t.trim().to_lowercase() == val)
+    {
         return 1;
     }
-    if false_list.iter().any(|f| f == a) {
+    if BUILTIN_FALSE.contains(&val.as_str())
+        || false_list.iter().any(|f| f.trim().to_lowercase() == val)
+    {
         return 0;
     }
     -1

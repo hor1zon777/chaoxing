@@ -15,6 +15,24 @@ pub struct AppConfig {
     pub chapters_per_course: u32,
     #[serde(default = "default_notopen_action")]
     pub notopen_action: String,
+    /// 任务失败/未开启章节的重试等待时间（秒，默认 1.0）
+    #[serde(default = "default_retry_interval")]
+    pub retry_interval: f64,
+    /// 是否在刷课开始时自动完成进行中的签到（默认 false）
+    #[serde(default)]
+    pub auto_sign: bool,
+    /// 是否允许章节检测答错后自动重做（默认 false）
+    #[serde(default)]
+    pub work_redo_enabled: bool,
+    /// 章节检测答错后的最大重做次数（默认 3）
+    #[serde(default = "default_work_max_retries")]
+    pub work_max_retries: u32,
+    /// 是否在刷完课程任务点后增加章节学习次数（默认 false）
+    #[serde(default)]
+    pub add_learning_count: bool,
+    /// 章节学习次数的目标总次数（默认 100）
+    #[serde(default = "default_target_count")]
+    pub target_count: u32,
     // 题库
     #[serde(default)]
     pub tiku_provider: String,
@@ -90,6 +108,15 @@ fn default_chapters_per_course() -> u32 {
 fn default_notopen_action() -> String {
     "retry".to_string()
 }
+fn default_retry_interval() -> f64 {
+    1.0
+}
+fn default_work_max_retries() -> u32 {
+    3
+}
+fn default_target_count() -> u32 {
+    100
+}
 fn default_cover_rate() -> f64 {
     0.9
 }
@@ -129,6 +156,12 @@ impl Default for AppConfig {
             tasks_per_chapter: default_tasks_per_chapter(),
             chapters_per_course: default_chapters_per_course(),
             notopen_action: default_notopen_action(),
+            retry_interval: default_retry_interval(),
+            auto_sign: false,
+            work_redo_enabled: false,
+            work_max_retries: default_work_max_retries(),
+            add_learning_count: false,
+            target_count: default_target_count(),
             tiku_provider: String::new(),
             tiku_tokens: String::new(),
             tiku_submit: false,

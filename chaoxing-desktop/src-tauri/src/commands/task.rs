@@ -14,6 +14,9 @@ use tauri::State;
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::api::course_point::get_course_point;
+use crate::api::empty_page::increase_chapter_learning_count;
+use crate::api::sign;
+use crate::api::work::WorkRetryConfig;
 use crate::error::AppError;
 use crate::models::events::TaskEvent;
 use crate::models::course::CourseTaskSelection;
@@ -106,13 +109,35 @@ pub async fn start_course_tasks(
     }
 
     // 一次性快照配置，避免多次 read 期间被 save_config 改写造成读到的字段不一致
-    let (tiku, tasks_per_chapter, chapters_per_course, check_llm_connection) = {
+    let (
+        tiku,
+        tasks_per_chapter,
+        chapters_per_course,
+        check_llm_connection,
+        retry_interval,
+        auto_sign,
+        work_retry,
+        add_learning_count,
+        target_count,
+    ) = {
         let config = state.config.read().await;
         (
             TikuManager::from_config(&config),
             config.tasks_per_chapter.clamp(1, 8),
             config.chapters_per_course.clamp(1, 8),
             config.check_llm_connection,
+            if config.retry_interval.is_finite() && config.retry_interval > 0.0 {
+                config.retry_interval
+            } else {
+                1.0
+            },
+            config.auto_sign,
+            WorkRetryConfig {
+                redo_enabled: config.work_redo_enabled,
+                max_retries: config.work_max_retries.max(1),
+            },
+            config.add_learning_count,
+            config.target_count,
         )
     };
 
@@ -131,6 +156,17 @@ pub async fn start_course_tasks(
     }
 
     let tiku_ref = if tiku.disabled || tiku_disabled_by_check { None } else { Some(Arc::new(tiku)) };
+
+    // 签到有时效性，所以在刷课开始前先处理当前进行中的签到
+    if auto_sign {
+        tracing::info!("已开启自动签到, 开始检查签到活动...");
+        for course in &courses {
+            if !state.is_running.load(Ordering::SeqCst) {
+                break;
+            }
+            let _ = sign::sign_in_course(&client, &course.course_id, &course.clazz_id, &course.title).await;
+        }
+    }
 
     // 并发控制：使用 Semaphore 限制同时运行的课程数
     let semaphore = Arc::new(Semaphore::new(jobs as usize));
@@ -234,7 +270,9 @@ pub async fn start_course_tasks(
                     &course.selected_points,
                     speed,
                     &notopen_action,
+                    retry_interval,
                     tiku_ref.clone(),
+                    work_retry,
                     tasks_per_chapter,
                     chapters_per_course,
                     &tx,
@@ -281,6 +319,40 @@ pub async fn start_course_tasks(
 
     // _guard 的 Drop 会自动重置 is_running / is_paused
     let was_cancelled = !is_running.load(Ordering::SeqCst);
+
+    // 刷课完成后，如果开启了增加章节学习次数，则依次为课程增加学习次数
+    if !was_cancelled && add_learning_count && target_count > 0 {
+        tracing::info!("刷课完成，开始增加章节学习次数...");
+        for course in &courses {
+            if !is_running.load(Ordering::SeqCst) {
+                break;
+            }
+            match get_course_point(&client, &course.course_id, &course.clazz_id, &course.cpi).await {
+                Ok(tree) => {
+                    let res = increase_chapter_learning_count(
+                        &client,
+                        &course.course_id,
+                        &course.clazz_id,
+                        &course.cpi,
+                        &course.title,
+                        &tree.points,
+                        target_count,
+                        &is_running,
+                        &is_paused,
+                    )
+                    .await;
+                    if res.is_failure() {
+                        tracing::error!("课程 [{}] 章节学习次数增加未完成: {:?}", course.title, res);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("课程 [{}] 获取章节列表失败，跳过学习次数增加: {}", course.title, e);
+                }
+            }
+        }
+    }
+
+    let was_cancelled = !is_running.load(Ordering::SeqCst);
     if !was_cancelled && task_error.is_none() {
         let _ = tx.send(TaskEvent::AllTasksCompleted);
     }
@@ -316,4 +388,19 @@ pub async fn cancel_tasks(state: State<'_, AppState>) -> Result<(), AppError> {
     state.is_running.store(false, Ordering::SeqCst);
     state.is_paused.store(false, Ordering::SeqCst);
     Ok(())
+}
+
+/// 手动触发单门课程的自动签到（返回成功签到次数）
+#[tauri::command]
+pub async fn sign_in_course(
+    state: State<'_, AppState>,
+    course_id: String,
+    clazz_id: String,
+    course_title: String,
+) -> Result<usize, AppError> {
+    let client = {
+        let client_lock = state.client.read().await;
+        client_lock.as_ref().ok_or(AppError::Unauthorized)?.clone()
+    };
+    Ok(sign::sign_in_course(&client, &course_id, &clazz_id, &course_title).await)
 }
