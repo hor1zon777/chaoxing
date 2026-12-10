@@ -40,6 +40,7 @@ export function CourseTaskSelectPage() {
   const navigate = useNavigate();
   const { courseId } = useParams<{ courseId: string }>();
   const [selectedJobTypes, setSelectedJobTypes] = useState<JobType[]>([]);
+  const [hideCompleted, setHideCompleted] = useState(true);
   // 使用细粒度 selector，避免对全 store 解构导致任一字段变化都 rerender
   const courses = useCourseStore((s) => s.courses);
   const courseTrees = useCourseStore((s) => s.courseTrees);
@@ -80,11 +81,21 @@ export function CourseTaskSelectPage() {
   );
 
   const filteredJobs = useMemo(() => {
-    if (selectedJobTypes.length === 0) return flatJobs;
-    return flatJobs.filter(
-      (job) => job.isLockedChapter || selectedJobTypes.includes(job.jobType),
-    );
-  }, [flatJobs, selectedJobTypes]);
+    return flatJobs.filter((job) => {
+      if (hideCompleted && job.isCompleted) return false;
+      if (selectedJobTypes.length === 0) return true;
+      return job.isLockedChapter || selectedJobTypes.includes(job.jobType);
+    });
+  }, [flatJobs, hideCompleted, selectedJobTypes]);
+
+  const hiddenCompletedCount = useMemo(() => {
+    if (!hideCompleted) return 0;
+    return flatJobs.filter((job) => {
+      if (!job.isCompleted) return false;
+      if (selectedJobTypes.length === 0) return true;
+      return job.isLockedChapter || selectedJobTypes.includes(job.jobType);
+    }).length;
+  }, [flatJobs, hideCompleted, selectedJobTypes]);
 
   const selectedJobKeys = useMemo(() => {
     if (!course) return [] as string[];
@@ -117,7 +128,7 @@ export function CourseTaskSelectPage() {
   const completionRate = flatJobs.length > 0 ? Math.round((completedJobCount / flatJobs.length) * 100) : 0;
 
   const isLoading = coursesLoading || (course ? treeLoadingIds.includes(course.id) : false);
-  const batchActionDisabled = isLoading || filteredJobs.length === 0;
+  const batchActionDisabled = isLoading || filteredJobs.every((job) => job.isCompleted);
 
   const toggleType = (type: JobType) => {
     setSelectedJobTypes((prev) =>
@@ -375,29 +386,48 @@ export function CourseTaskSelectPage() {
         }}
       >
         <div style={{ maxWidth: 1024, margin: "0 auto" }}>
-          <div style={{ marginBottom: 18 }}>
-            <span
-              style={{
-                fontFamily: "var(--apple-font-text)",
-                fontSize: 14,
-                fontWeight: 600,
-                letterSpacing: "-0.224px",
-                color: "var(--apple-color-ink-muted-48)",
-                marginRight: 12,
-              }}
+          <div
+            style={{
+              marginBottom: 18,
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+            }}
+          >
+            <div>
+              <span
+                style={{
+                  fontFamily: "var(--apple-font-text)",
+                  fontSize: 14,
+                  fontWeight: 600,
+                  letterSpacing: "-0.224px",
+                  color: "var(--apple-color-ink-muted-48)",
+                  marginRight: 12,
+                }}
+              >
+                筛选类型
+              </span>
+              <span
+                style={{
+                  fontFamily: "var(--apple-font-text)",
+                  fontSize: 12,
+                  color: "var(--apple-color-ink-muted-48)",
+                  letterSpacing: "-0.12px",
+                }}
+              >
+                当前显示 {filteredJobs.length} 个任务，已选 {filteredSelectedCount} 个
+                {hiddenCompletedCount > 0 ? `（已隐藏 ${hiddenCompletedCount} 个已完成）` : ""}
+              </span>
+            </div>
+            <Chip
+              selected={hideCompleted}
+              disabled={isLoading}
+              onClick={() => setHideCompleted((prev) => !prev)}
             >
-              筛选类型
-            </span>
-            <span
-              style={{
-                fontFamily: "var(--apple-font-text)",
-                fontSize: 12,
-                color: "var(--apple-color-ink-muted-48)",
-                letterSpacing: "-0.12px",
-              }}
-            >
-              当前筛选 {filteredJobs.length} 个任务，已选 {filteredSelectedCount} 个
-            </span>
+              隐藏已完成{completedJobCount > 0 ? ` (${completedJobCount})` : ""}
+            </Chip>
           </div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
             {jobTypeOptions.map((option) => (
@@ -556,8 +586,23 @@ export function CourseTaskSelectPage() {
           ) : filteredJobs.length === 0 ? (
             <Card>
               <Empty
-                description={selectedJobTypes.length === 0 ? "暂无可选任务" : "当前筛选下暂无任务"}
+                description={
+                  hiddenCompletedCount > 0
+                    ? pendingJobCount === 0 && selectedJobTypes.length === 0
+                      ? `全部任务已完成（已隐藏 ${hiddenCompletedCount} 个已完成任务）`
+                      : `当前筛选下暂无未完成任务（已隐藏 ${hiddenCompletedCount} 个已完成任务）`
+                    : selectedJobTypes.length === 0
+                      ? "暂无可选任务"
+                      : "当前筛选下暂无任务"
+                }
               />
+              {hiddenCompletedCount > 0 ? (
+                <div style={{ display: "flex", justifyContent: "center", marginTop: 16 }}>
+                  <UtilityButton light onClick={() => setHideCompleted(false)}>
+                    显示已完成任务
+                  </UtilityButton>
+                </div>
+              ) : null}
             </Card>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
