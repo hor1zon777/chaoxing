@@ -41,6 +41,7 @@ export function CoursesPage() {
     fetchCourses,
     activateCourse,
     setCourseTypeFilter,
+    getFlatJobsForCourse,
   } = useCourseStore();
 
   useEffect(() => {
@@ -252,9 +253,9 @@ export function CoursesPage() {
                   const isSelected = selectedCourseIds.includes(course.id);
                   const isActivating = activatingId === course.id;
                   const tree = courseTrees[course.id];
-                  const jobs = tree ? tree.points.flatMap((p) => p.jobs) : [];
-                  const totalJobs = jobs.length;
-                  const completedJobs = jobs.filter((j) => j.isCompleted).length;
+                  const flatJobs = tree ? getFlatJobsForCourse(course.id) : [];
+                  const totalJobs = flatJobs.length;
+                  const completedJobs = flatJobs.filter((j) => j.isCompleted).length;
                   const completionRate = totalJobs > 0 ? Math.round((completedJobs / totalJobs) * 100) : 0;
                   const hasProgressData = tree !== undefined && totalJobs > 0;
                   return (
