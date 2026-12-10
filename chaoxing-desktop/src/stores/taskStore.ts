@@ -1,4 +1,7 @@
 import { create } from "zustand";
+import { invoke, Channel } from "@tauri-apps/api/core";
+import { useCourseStore } from "./courseStore";
+import type { CourseLearningSelection } from "../types/course";
 import type {
   TaskEvent,
   LogEntry,
@@ -9,6 +12,10 @@ import type {
 
 /** 日志上限，超过后截断前半部分 */
 const MAX_LOGS = 5000;
+
+/** 模块级全局事件通道与会话号：切页卸载 TaskPage 时不会断开后端事件流 */
+let activeChannel: Channel<TaskEvent> | null = null;
+let activeSessionId = 0;
 
 /** 构造 videoProgress 的复合 key —— 多课程并发时同 jobId 不会互相覆盖 */
 function videoProgressKey(courseId: string, jobId: string): string {
@@ -30,6 +37,19 @@ interface TaskState {
   /** 日志过滤级别 */
   logFilter: "all" | "info" | "warn" | "error";
 
+  /** 启动课程任务（在 store 层持有 Channel，切页不丢进度与日志） */
+  startTasks: (params: {
+    courses: CourseLearningSelection[];
+    speed: number;
+    jobs: number;
+    notopenAction: "retry" | "continue";
+  }) => Promise<void>;
+  /** 暂停任务 */
+  pauseTasks: () => Promise<void>;
+  /** 恢复任务 */
+  resumeTasks: () => Promise<void>;
+  /** 停止任务 */
+  stopTasks: () => Promise<void>;
   /** 处理后端推送的任务事件 */
   handleTaskEvent: (event: TaskEvent) => void;
   /** 添加一条日志 */
@@ -55,6 +75,87 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   videoProgress: {},
   logs: [],
   logFilter: "all",
+
+  startTasks: async ({ courses, speed, jobs, notopenAction }) => {
+    const { reset, setRunning, handleTaskEvent, addLog } = get();
+    reset();
+    setRunning(true);
+
+    if (activeChannel) {
+      activeChannel.onmessage = () => {};
+      activeChannel = null;
+    }
+    activeSessionId += 1;
+    const currentSession = activeSessionId;
+
+    const channel = new Channel<TaskEvent>();
+    channel.onmessage = (event: TaskEvent) => {
+      if (currentSession !== activeSessionId) return;
+      handleTaskEvent(event);
+    };
+    activeChannel = channel;
+
+    try {
+      await invoke("start_course_tasks", {
+        channel,
+        courses,
+        speed,
+        jobs,
+        notopenAction,
+      });
+    } catch (e: unknown) {
+      if (currentSession === activeSessionId) {
+        const errorMsg = e instanceof Error ? e.message : String(e);
+        addLog("error", `任务启动失败: ${errorMsg}`);
+      }
+    } finally {
+      if (currentSession === activeSessionId) {
+        activeChannel = null;
+        set({ isRunning: false, isPaused: false, videoProgress: {} });
+      }
+    }
+  },
+
+  pauseTasks: async () => {
+    const { setPaused, addLog } = get();
+    try {
+      await invoke("pause_tasks");
+      setPaused(true);
+      addLog("info", "任务已暂停");
+    } catch (e: unknown) {
+      const errorMsg = e instanceof Error ? e.message : String(e);
+      addLog("error", `暂停失败: ${errorMsg}`);
+    }
+  },
+
+  resumeTasks: async () => {
+    const { setPaused, addLog } = get();
+    try {
+      await invoke("resume_tasks");
+      setPaused(false);
+      addLog("info", "任务已恢复");
+    } catch (e: unknown) {
+      const errorMsg = e instanceof Error ? e.message : String(e);
+      addLog("error", `恢复失败: ${errorMsg}`);
+    }
+  },
+
+  stopTasks: async () => {
+    const { addLog } = get();
+    try {
+      await invoke("cancel_tasks");
+      activeSessionId += 1;
+      if (activeChannel) {
+        activeChannel.onmessage = () => {};
+        activeChannel = null;
+      }
+      set({ isRunning: false, isPaused: false, videoProgress: {} });
+      addLog("warn", "任务已手动停止");
+    } catch (e: unknown) {
+      const errorMsg = e instanceof Error ? e.message : String(e);
+      addLog("error", `停止失败: ${errorMsg}`);
+    }
+  },
 
   handleTaskEvent: (event: TaskEvent) => {
     const { addLog } = get();
@@ -100,6 +201,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
           };
         });
         addLog("info", `课程完成: ${event.courseTitle}`);
+        useCourseStore.getState().invalidateCourseTree(event.courseId);
         break;
       }
 
@@ -155,6 +257,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
           };
         });
         addLog("info", `章节完成: ${event.chapterTitle}`);
+        useCourseStore.getState().invalidateCourseTree(event.courseId);
         break;
       }
 
@@ -206,6 +309,9 @@ export const useTaskStore = create<TaskState>((set, get) => ({
           };
         });
         addLog("info", `任务完成: ${event.jobName}`);
+        useCourseStore
+          .getState()
+          .markJobCompleted(event.courseId, event.chapterId, event.jobId);
         break;
       }
 

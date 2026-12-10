@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::api::client::HttpClient;
+use crate::api::course_card;
 use crate::crypto::enc::get_video_enc;
 use crate::error::AppError;
 use crate::models::events::TaskEvent;
@@ -31,6 +32,25 @@ const LOOP_INTERVAL: f64 = 1.0;
 
 /// 模拟播放循环的最大运行时间（秒），防止服务器永不返回 isPassed 时无限循环
 const MAX_PLAY_LOOP_SECONDS: u64 = 7200;
+
+/// 超星官方 videojs-ext.min.js 的 isdrag 事件枚举：
+/// - 0: playing（正常播放心跳）
+/// - 3: play（开始播放）
+/// - 4: ended（播放结束 / 完成判定）
+const ISDRAG_PLAYING: u8 = 0;
+const ISDRAG_PLAY: u8 = 3;
+const ISDRAG_ENDED: u8 = 4;
+
+/// 计算视频上报时的 isdrag 值（对齐官方 videojs-ext.min.js）
+fn resolve_isdrag(playing_time: u64, duration: u64, is_initial_start: bool) -> u8 {
+    if duration > 0 && playing_time >= duration {
+        ISDRAG_ENDED
+    } else if is_initial_start {
+        ISDRAG_PLAY
+    } else {
+        ISDRAG_PLAYING
+    }
+}
 
 /// 缓存 rt 正则
 static RT_RE: OnceLock<Regex> = OnceLock::new();
@@ -82,6 +102,7 @@ fn media_referer(media_type: &str) -> &'static str {
 ///
 /// 对应 Python: Chaoxing.video_progress_log()
 /// 返回 (is_passed, http_status_code)
+#[allow(clippy::too_many_arguments)]
 async fn video_progress_log(
     client: &HttpClient,
     course_id: &str,
@@ -93,6 +114,7 @@ async fn video_progress_log(
     duration: u64,
     playing_time: u64,
     media_type: &str,
+    isdrag: u8,
 ) -> Result<(bool, u16), AppError> {
     client.video_rate_limiter.limit_rate().await;
 
@@ -119,7 +141,7 @@ async fn video_progress_log(
             ("courseId", course_id.to_string()),
             ("jobid", job.jobid.clone()),
             ("userid", uid.clone()),
-            ("isdrag", "3".to_string()),
+            ("isdrag", isdrag.to_string()),
             ("view", "pc".to_string()),
             ("enc", enc.clone()),
             ("dtype", media_type.to_string()),
@@ -260,7 +282,8 @@ pub async fn study_video(
         };
 
     // playTime 在 Python 中是毫秒，转换为秒
-    let mut play_time = job.play_time / 1000;
+    let mut play_time = (job.play_time / 1000).min(duration);
+    let mut play_time_f = play_time as f64;
 
     tracing::info!(
         "开始任务: {}, 总时长: {}s, 已进行: {}s",
@@ -269,29 +292,78 @@ pub async fn study_video(
         play_time
     );
 
-    // 2. 先尝试直接完成
+    if job.otherinfo.contains("-ds_0") && speed > 1.0 {
+        tracing::info!(
+            "提示: {} 启用了禁止倍速标记 (ds_0)，若平台开启真实观看时长校验，进度到达 100% 后需等待平台确认完成",
+            job.name
+        );
+    }
+
+    // 先推送一次初始视频进度，避免界面空白等待
+    if let Some(tx) = event_tx {
+        let _ = tx.send(TaskEvent::VideoProgress {
+            course_id: course_id.to_string(),
+            job_id: job.jobid.clone(),
+            job_name: job.name.clone(),
+            current_time: play_time,
+            total_duration: duration,
+        });
+    }
+
+    // 2. 先发送开始播放(isdrag=3)并尝试直接完成(isdrag=4)
     let (passed1, _) = video_progress_log(
-        client, course_id, clazz_id, cpi, job, job_info, &dtoken, duration, play_time, media_type,
+        client,
+        course_id,
+        clazz_id,
+        cpi,
+        job,
+        job_info,
+        &dtoken,
+        duration,
+        play_time,
+        media_type,
+        resolve_isdrag(play_time, duration, true),
     )
     .await?;
 
     let (passed2, _) = video_progress_log(
-        client, course_id, clazz_id, cpi, job, job_info, &dtoken, duration, duration, media_type,
+        client,
+        course_id,
+        clazz_id,
+        cpi,
+        job,
+        job_info,
+        &dtoken,
+        duration,
+        duration,
+        media_type,
+        ISDRAG_ENDED,
     )
     .await?;
 
     if passed1 || passed2 {
+        if let Some(tx) = event_tx {
+            let _ = tx.send(TaskEvent::VideoProgress {
+                course_id: course_id.to_string(),
+                job_id: job.jobid.clone(),
+                job_name: job.name.clone(),
+                current_time: duration,
+                total_duration: duration,
+            });
+        }
         tracing::info!("任务瞬间完成: {}", job.name);
         return Ok(StudyResult::Success);
     }
 
     // 3. 进入模拟播放循环
-    let mut last_log_time: u64 = 0;
+    let mut last_log_time: u64 = play_time;
     let mut wait_time = rand::thread_rng().gen_range(30..=90) as u64;
     let mut forbidden_retry = 0u32;
     let max_forbidden_retry = 2u32;
+    let mut end_retry_count = 0u32;
     let mut current_dtoken = dtoken;
     let loop_start = tokio::time::Instant::now();
+    let mut last_iter = tokio::time::Instant::now();
 
     loop {
         // 安全上限：防止服务器永不返回 isPassed 时无限循环
@@ -304,19 +376,42 @@ pub async fn study_video(
             return Ok(StudyResult::Cancelled);
         }
 
-        while is_paused.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if !is_running.load(Ordering::SeqCst) {
-                tracing::info!("视频任务已取消: {}", job.name);
-                return Ok(StudyResult::Cancelled);
+        if is_paused.load(Ordering::SeqCst) {
+            while is_paused.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if !is_running.load(Ordering::SeqCst) {
+                    tracing::info!("视频任务已取消: {}", job.name);
+                    return Ok(StudyResult::Cancelled);
+                }
             }
+            // 暂停恢复后重置计时基准，避免将暂停时长计入播放时长
+            last_iter = tokio::time::Instant::now();
         }
 
-        // 已到达满时长：只做完成检查，不再模拟播放
-        if play_time == duration {
+        // 已到达满时长：按官网 ended (isdrag=4) 上报并校验平台完成状态
+        if play_time >= duration {
+            if let Some(tx) = event_tx {
+                let _ = tx.send(TaskEvent::VideoProgress {
+                    course_id: course_id.to_string(),
+                    job_id: job.jobid.clone(),
+                    job_name: job.name.clone(),
+                    current_time: duration,
+                    total_duration: duration,
+                });
+            }
+
             let (passed, status) = video_progress_log(
-                client, course_id, clazz_id, cpi, job, job_info,
-                &current_dtoken, duration, play_time, media_type,
+                client,
+                course_id,
+                clazz_id,
+                cpi,
+                job,
+                job_info,
+                &current_dtoken,
+                duration,
+                duration,
+                media_type,
+                ISDRAG_ENDED,
             )
             .await?;
 
@@ -342,8 +437,11 @@ pub async fn study_video(
                     current_dtoken = new_dtoken;
                     duration = new_duration;
                     if let Some(refreshed_play) = refreshed_meta.get("playTime").and_then(|v| v.as_u64()) {
-                        play_time = refreshed_play.min(duration);
+                        play_time = (refreshed_play / 1000).min(duration);
+                        play_time_f = play_time as f64;
+                        last_log_time = play_time;
                     }
+                    last_iter = tokio::time::Instant::now();
                     continue;
                 } else {
                     tracing::error!("会话恢复失败，刷新后的视频元数据缺少必要字段 (dtoken, duration)");
@@ -351,6 +449,71 @@ pub async fn study_video(
                 }
             } else if status != 200 {
                 return Ok(StudyResult::Error);
+            }
+
+            end_retry_count += 1;
+
+            // 定期刷新 dtoken 并通过章节卡片交叉校验是否已通过（防止日志接口延迟或防跳进度卡滞）
+            if end_retry_count % 3 == 0 {
+                if let Ok(Some((new_dtoken, new_duration, _))) =
+                    fetch_video_info(client, &job.objectid, &fid, referer).await
+                {
+                    current_dtoken = new_dtoken;
+                    duration = new_duration;
+                }
+
+                if !job_info.knowledgeid.is_empty() {
+                    if let Ok((refreshed_jobs, _)) = course_card::get_job_list(
+                        client,
+                        course_id,
+                        clazz_id,
+                        &job_info.knowledgeid,
+                        cpi,
+                    )
+                    .await
+                    {
+                        if let Some(matched) = refreshed_jobs.iter().find(|j| j.jobid == job.jobid) {
+                            if matched.is_completed {
+                                tracing::info!("平台已确认视频任务完成: {}", job.name);
+                                return Ok(StudyResult::Success);
+                            }
+                            let server_play_time = matched.play_time / 1000;
+                            if server_play_time + 120 < duration {
+                                let bridge_time = (server_play_time + 60).min(duration);
+                                tracing::info!(
+                                    "检测到平台记录进度滞后 ({}/{}s)，发送过渡心跳 {}s: {}",
+                                    server_play_time,
+                                    duration,
+                                    bridge_time,
+                                    job.name
+                                );
+                                let _ = video_progress_log(
+                                    client,
+                                    course_id,
+                                    clazz_id,
+                                    cpi,
+                                    job,
+                                    job_info,
+                                    &current_dtoken,
+                                    duration,
+                                    bridge_time,
+                                    media_type,
+                                    ISDRAG_PLAYING,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if end_retry_count == 1 || end_retry_count % 3 == 0 {
+                tracing::info!(
+                    "视频进度已达 100%，等待平台确认完成: {} (已运行 {}s，第 {} 次校验)",
+                    job.name,
+                    loop_start.elapsed().as_secs(),
+                    end_retry_count
+                );
             }
 
             // 服务器尚未确认完成，等待后重试
@@ -372,15 +535,33 @@ pub async fn study_video(
             continue;
         }
 
-        // 到达上报间隔（saturating 避免未来 reset play_time 时溢出 panic）
+        // 到达上报间隔（正常播放心跳使用 isdrag=0）
         if play_time.saturating_sub(last_log_time) >= wait_time {
             let (passed, status) = video_progress_log(
-                client, course_id, clazz_id, cpi, job, job_info,
-                &current_dtoken, duration, play_time, media_type,
+                client,
+                course_id,
+                clazz_id,
+                cpi,
+                job,
+                job_info,
+                &current_dtoken,
+                duration,
+                play_time,
+                media_type,
+                resolve_isdrag(play_time, duration, false),
             )
             .await?;
 
             if passed {
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(TaskEvent::VideoProgress {
+                        course_id: course_id.to_string(),
+                        job_id: job.jobid.clone(),
+                        job_name: job.name.clone(),
+                        current_time: duration,
+                        total_duration: duration,
+                    });
+                }
                 tracing::info!("任务完成: {}", job.name);
                 return Ok(StudyResult::Success);
             }
@@ -402,8 +583,11 @@ pub async fn study_video(
                     current_dtoken = new_dtoken;
                     duration = new_duration;
                     if let Some(refreshed_play) = refreshed_meta.get("playTime").and_then(|v| v.as_u64()) {
-                        play_time = refreshed_play.min(duration);
+                        play_time = (refreshed_play / 1000).min(duration);
+                        play_time_f = play_time as f64;
+                        last_log_time = play_time;
                     }
+                    last_iter = tokio::time::Instant::now();
                     continue;
                 } else {
                     tracing::error!("会话恢复失败，刷新后的视频元数据缺少必要字段 (dtoken, duration)");
@@ -413,12 +597,28 @@ pub async fn study_video(
                 return Ok(StudyResult::Error);
             }
 
+            let pct = if duration > 0 {
+                ((play_time as f64 / duration as f64) * 100.0).round() as u64
+            } else {
+                100
+            };
+            tracing::info!(
+                "视频进度上报: {} ({}/{}s, {}%)",
+                job.name,
+                play_time,
+                duration,
+                pct
+            );
+
             wait_time = rand::thread_rng().gen_range(30..=90);
             last_log_time = play_time;
         }
 
-        play_time = ((play_time as f64) + LOOP_INTERVAL * speed)
-            .min(duration as f64) as u64;
+        let now = tokio::time::Instant::now();
+        let dt = now.duration_since(last_iter).as_secs_f64() * speed;
+        last_iter = now;
+        play_time_f = (play_time_f + dt).min(duration as f64);
+        play_time = play_time_f as u64;
 
         if let Some(tx) = event_tx {
             let _ = tx.send(TaskEvent::VideoProgress {
@@ -431,5 +631,18 @@ pub async fn study_video(
         }
 
         tokio::time::sleep(Duration::from_secs_f64(LOOP_INTERVAL)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_isdrag_matches_official_player() {
+        assert_eq!(resolve_isdrag(0, 1794, true), ISDRAG_PLAY);
+        assert_eq!(resolve_isdrag(60, 1794, false), ISDRAG_PLAYING);
+        assert_eq!(resolve_isdrag(1794, 1794, false), ISDRAG_ENDED);
+        assert_eq!(resolve_isdrag(1794, 1794, true), ISDRAG_ENDED);
     }
 }

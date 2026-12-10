@@ -908,9 +908,9 @@ class Chaoxing:
             while not passed:
                 # Sometimes the last request needs to be sent several times to complete the task
                 if play_time - last_log_time >= wait_time or play_time == duration:
-
+                    isdrag_val = 4 if play_time >= duration else 0
                     passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration,
-                                                            int(play_time), _type, headers=headers)
+                                                            int(play_time), _type, _isdrag=isdrag_val, headers=headers)
 
                     if state == 403:
                         if forbidden_retry >= max_forbidden_retry:

@@ -63,6 +63,10 @@ interface CourseState {
   getFlatJobsForCourse: (courseId: string) => FlatCourseJob[];
   /** 获取已选课程的学习范围 */
   getSelectedLearningSelections: () => CourseLearningSelection[];
+  /** 标记单个任务点已完成并同步更新缓存与待选范围 */
+  markJobCompleted: (courseId: string, pointId: string, jobId: string) => void;
+  /** 使指定课程的内容树缓存失效，确保后续重新拉取最新解锁/完成状态 */
+  invalidateCourseTree: (courseId: string) => void;
   /** 重置课程相关状态 */
   reset: () => void;
 }
@@ -491,6 +495,100 @@ export const useCourseStore = create<CourseState>((set, get) => ({
         };
       })
       .filter((item): item is CourseLearningSelection => item !== null);
+  },
+
+  markJobCompleted: (courseId, pointId, jobId) => {
+    set((state) => {
+      const matchedKeys = new Set<string>();
+      for (const c of state.courses) {
+        if (c.courseId === courseId || c.id === courseId) {
+          matchedKeys.add(c.id);
+        }
+      }
+      for (const [key, sel] of Object.entries(state.learningSelections)) {
+        if (key === courseId || sel.courseId === courseId) {
+          matchedKeys.add(key);
+        }
+      }
+      if (state.courseTrees[courseId]) {
+        matchedKeys.add(courseId);
+      }
+      if (matchedKeys.size === 0) {
+        return {};
+      }
+
+      const nextTrees = { ...state.courseTrees };
+      const nextSelections = { ...state.learningSelections };
+      let nextSelectedCourseIds = state.selectedCourseIds;
+
+      for (const key of matchedKeys) {
+        const tree = nextTrees[key];
+        if (tree) {
+          nextTrees[key] = {
+            ...tree,
+            points: tree.points.map((point) => {
+              if (point.id !== pointId) return point;
+              const updatedJobs = point.jobs.map((job) =>
+                job.id === jobId ? { ...job, isCompleted: true } : job,
+              );
+              const allDone =
+                updatedJobs.length > 0 && updatedJobs.every((job) => job.isCompleted);
+              return {
+                ...point,
+                hasFinished: point.hasFinished || (!point.needUnlock && allDone),
+                jobs: updatedJobs,
+              };
+            }),
+          };
+        }
+
+        const selection = nextSelections[key];
+        if (selection) {
+          const updatedPoints = selection.selectedPoints
+            .map((point) => {
+              if (point.pointId !== pointId) return point;
+              return {
+                ...point,
+                selectedJobIds: point.selectedJobIds.filter((id) => id !== jobId),
+              };
+            })
+            .filter((point) => point.selectedJobIds.length > 0);
+          nextSelections[key] = {
+            ...selection,
+            selectedPoints: updatedPoints,
+          };
+          nextSelectedCourseIds = syncSelectedCourseIds(
+            nextSelectedCourseIds,
+            key,
+            updatedPoints.length,
+          );
+        }
+      }
+
+      return {
+        courseTrees: nextTrees,
+        learningSelections: nextSelections,
+        selectedCourseIds: nextSelectedCourseIds,
+      };
+    });
+  },
+
+  invalidateCourseTree: (courseId) => {
+    set((state) => {
+      const nextTrees = { ...state.courseTrees };
+      let changed = false;
+      for (const c of state.courses) {
+        if ((c.courseId === courseId || c.id === courseId) && nextTrees[c.id]) {
+          delete nextTrees[c.id];
+          changed = true;
+        }
+      }
+      if (nextTrees[courseId]) {
+        delete nextTrees[courseId];
+        changed = true;
+      }
+      return changed ? { courseTrees: nextTrees } : {};
+    });
   },
 
   reset: () =>

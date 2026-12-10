@@ -305,8 +305,8 @@ fn process_video_task(card: &Value, other_info: &str, is_completed: bool) -> Opt
         jtoken: String::new(),
         enc: String::new(),
         play_time: card.get("playTime").and_then(|v| v.as_u64()).unwrap_or(0),
-        rt: json_str(&property, "rt"),
-        att_duration: json_str(card, "attDuration"),
+        rt: json_str_or_number(&property, "rt"),
+        att_duration: json_str_or_number(card, "attDuration"),
         att_duration_enc: json_str(card, "attDurationEnc"),
         video_face_capture_enc: json_str(card, "videoFaceCaptureEnc"),
         property: HashMap::new(),
@@ -596,5 +596,29 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].job_type, JobType::Read);
         assert!(jobs[0].is_completed);
+    }
+
+    #[test]
+    fn test_video_numeric_att_duration_and_rt_preserved() {
+        let html = r#"<html><script>
+        mArg = {"attachments":[{
+            "job": true,
+            "jobid": "1404350255756",
+            "type": "video",
+            "mid": "11640183332031404350255411",
+            "objectId": "53b377f5a31069a533d7bb8a",
+            "otherInfo": "nodeId_1252611274-cpi_509356535-rt_d-ds_0-ff_1&courseId=267431286",
+            "attDuration": 1794,
+            "attDurationEnc": "4d491f9c568bb33ff0f72c7151d854c9",
+            "videoFaceCaptureEnc": "827474fa40982d6424be55c3ec5ae80a",
+            "property": {"name": "TS002A1-71A2.mp4", "rt": 0.9}
+        }],"defaults":{"knowledgeid":1252611274}};
+        </script></html>"#;
+
+        let (jobs, _) = parse_course_card(html).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].att_duration, "1794");
+        assert_eq!(jobs[0].att_duration_enc, "4d491f9c568bb33ff0f72c7151d854c9");
+        assert_eq!(jobs[0].rt, "0.9");
     }
 }

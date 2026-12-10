@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke, Channel } from "@tauri-apps/api/core";
 import { Empty, Progress, Select, Tooltip, message } from "antd";
 import {
   PlayCircleOutlined,
@@ -10,7 +9,7 @@ import {
 import { useTaskStore } from "../stores/taskStore";
 import { useCourseStore } from "../stores/courseStore";
 import { useConfigStore } from "../stores/configStore";
-import type { TaskEvent, LogEntry } from "../types/task";
+import type { LogEntry } from "../types/task";
 import { Card, Chip, Eyebrow, Headline, Metric, PillButton, Tag, UtilityButton } from "../components/ui/appleUI";
 
 function formatTime(seconds: number): string {
@@ -114,34 +113,19 @@ export function TaskPage() {
     videoProgress,
     logs,
     logFilter,
-    handleTaskEvent,
+    startTasks,
+    pauseTasks,
+    resumeTasks,
+    stopTasks,
     setLogFilter,
     clearLogs,
-    setRunning,
-    setPaused,
-    reset,
-    addLog,
   } = useTaskStore();
 
   const { courses, selectedCourseIds, learningSelections, getSelectedLearningSelections } =
     useCourseStore();
   const logContainerRef = useRef<HTMLDivElement>(null);
-  const channelRef = useRef<Channel<TaskEvent> | null>(null);
-  // 每次 start 递增，用来在组件卸载/重启任务时让旧 channel 的事件失效，
-  // 避免重新进页 + 启动新任务时旧事件错位归入新 session
-  const sessionIdRef = useRef(0);
   const hasInitializedLogScrollRef = useRef(false);
   const previousLastLogRef = useRef<string | null>(null);
-
-  // 组件卸载时清理 channel 回调，防止页面切换后旧 channel 仍在投递事件
-  useEffect(() => {
-    return () => {
-      if (channelRef.current) {
-        channelRef.current.onmessage = () => {};
-        channelRef.current = null;
-      }
-    };
-  }, []);
 
   useEffect(() => {
     const container = logContainerRef.current;
@@ -203,8 +187,8 @@ export function TaskPage() {
     });
   }, [selectedCourses, learningSelections]);
 
-  const handleStart = useCallback(async () => {
-    if (isActionPending) return;
+  const handleStart = useCallback(() => {
+    if (isRunning || isActionPending) return;
     if (selectedCourses.length === 0) {
       message.warning("请先进入课程配置页选择任务后再开始学习");
       return;
@@ -218,100 +202,54 @@ export function TaskPage() {
       return;
     }
 
-    setIsActionPending(true);
-    reset();
-    setRunning(true);
-
-    // 失效上一个 channel：先清空回调，再让 sessionId 自增，旧 channel 之后到达的消息会被丢弃
-    if (channelRef.current) {
-      channelRef.current.onmessage = () => {};
-      channelRef.current = null;
-    }
-    sessionIdRef.current += 1;
-    const currentSession = sessionIdRef.current;
-
-    const channel = new Channel<TaskEvent>();
-    channel.onmessage = (event: TaskEvent) => {
-      // 旧 session 的事件直接丢弃，避免重启任务时事件错位
-      if (currentSession !== sessionIdRef.current) return;
-      handleTaskEvent(event);
-    };
-    channelRef.current = channel;
-
-    try {
-      await invoke("start_course_tasks", {
-        channel,
-        courses: courseSelections,
-        speed,
-        jobs: jobCount,
-        notopenAction,
-      });
-    } catch (e: unknown) {
-      const errorMsg = e instanceof Error ? e.message : String(e);
-      addLog("error", `任务启动失败: ${errorMsg}`);
-      setRunning(false);
-    } finally {
-      setIsActionPending(false);
-    }
+    // startTasks 内部会同步设置 isRunning=true，且后端命令会在整批任务结束后才 resolve；
+    // 不能用 isActionPending 阻塞整个运行期，否则运行期间暂停/停止按钮会被禁用。
+    void startTasks({
+      courses: courseSelections,
+      speed,
+      jobs: jobCount,
+      notopenAction,
+    });
   }, [
+    isRunning,
     isActionPending,
-    selectedCourses,
+    selectedCourses.length,
     getSelectedLearningSelections,
+    startTasks,
     speed,
     jobCount,
     notopenAction,
-    reset,
-    setRunning,
-    handleTaskEvent,
-    addLog,
   ]);
 
   const handlePause = useCallback(async () => {
     if (isActionPending) return;
     setIsActionPending(true);
     try {
-      await invoke("pause_tasks");
-      setPaused(true);
-      addLog("info", "任务已暂停");
-    } catch (e: unknown) {
-      const errorMsg = e instanceof Error ? e.message : String(e);
-      addLog("error", `暂停失败: ${errorMsg}`);
+      await pauseTasks();
     } finally {
       setIsActionPending(false);
     }
-  }, [isActionPending, setPaused, addLog]);
+  }, [isActionPending, pauseTasks]);
 
   const handleResume = useCallback(async () => {
     if (isActionPending) return;
     setIsActionPending(true);
     try {
-      await invoke("resume_tasks");
-      setPaused(false);
-      addLog("info", "任务已恢复");
-    } catch (e: unknown) {
-      const errorMsg = e instanceof Error ? e.message : String(e);
-      addLog("error", `恢复失败: ${errorMsg}`);
+      await resumeTasks();
     } finally {
       setIsActionPending(false);
     }
-  }, [isActionPending, setPaused, addLog]);
+  }, [isActionPending, resumeTasks]);
 
   const handleStop = useCallback(async () => {
     if (isActionPending) return;
     setIsActionPending(true);
     try {
-      await invoke("cancel_tasks");
-      setRunning(false);
-      setPaused(false);
-      channelRef.current = null;
-      addLog("warn", "任务已手动停止");
-    } catch (e: unknown) {
-      const errorMsg = e instanceof Error ? e.message : String(e);
-      addLog("error", `停止失败: ${errorMsg}`);
+      await stopTasks();
     } finally {
       setIsActionPending(false);
     }
-  }, [isActionPending, setRunning, setPaused, addLog]);
+  }, [isActionPending, stopTasks]);
 
   const filteredLogs = useMemo(() => {
     if (logFilter === "all") return logs;
@@ -481,15 +419,17 @@ export function TaskPage() {
             <Metric
               label={isRunning ? "总体进度" : "当前状态"}
               value={
-                isRunning && totalChapters > 0
+                isRunning && (totalChapters > 0 || totalJobs > 0)
                   ? `${overallPercent}%`
                   : selectedCourses.length > 0
                     ? "就绪"
                     : "待配置"
               }
               hint={
-                isRunning && totalChapters > 0
-                  ? `${completedChapters}/${totalChapters} 章节`
+                isRunning && (totalChapters > 0 || totalJobs > 0)
+                  ? totalJobs > 0
+                    ? `${completedJobs}/${totalJobs} 任务 · ${completedChapters}/${totalChapters} 章节`
+                    : `${completedChapters}/${totalChapters} 章节`
                   : "可随时开始"
               }
             />
@@ -525,12 +465,14 @@ export function TaskPage() {
                   }}
                 >
                   {isRunning
-                    ? `${completedChapters} / ${totalChapters || totalSelectedPoints || 0} 章节`
+                    ? totalJobs > 0
+                      ? `${completedJobs} / ${totalJobs} 任务 · ${completedChapters} / ${totalChapters || totalSelectedPoints || 0} 章节`
+                      : `${completedChapters} / ${totalChapters || totalSelectedPoints || 0} 章节`
                     : `共 ${totalSelectedJobs} 个任务点待执行`}
                 </span>
               </div>
               <Progress
-                percent={isRunning && totalChapters > 0 ? overallPercent : totalSelectedJobs > 0 ? 100 : 0}
+                percent={isRunning && (totalChapters > 0 || totalJobs > 0) ? overallPercent : totalSelectedJobs > 0 ? 100 : 0}
                 status={isRunning ? (overallPercent === 100 ? "success" : "active") : "normal"}
                 showInfo={false}
               />
