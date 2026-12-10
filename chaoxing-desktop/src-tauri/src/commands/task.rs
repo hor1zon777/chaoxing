@@ -259,6 +259,8 @@ pub async fn start_course_tasks(
             });
 
             let scheduler = TaskScheduler::new(is_running.clone(), is_paused.clone());
+            let course_has_locked =
+                chapter_tree.has_locked || selected_chapters.iter().any(|p| p.need_unlock);
 
             if let Err(e) = scheduler
                 .run_course(
@@ -275,6 +277,7 @@ pub async fn start_course_tasks(
                     work_retry,
                     tasks_per_chapter,
                     chapters_per_course,
+                    course_has_locked,
                     &tx,
                 )
                 .await

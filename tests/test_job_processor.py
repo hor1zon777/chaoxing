@@ -128,10 +128,19 @@ class JobProcessorTestCase(unittest.TestCase):
         self.assertEqual(task.tries, 0)
         self.assertTrue(processor.retry_queue.empty())
 
-    def test_has_finished_but_jobs_exist_still_processed(self):
-        """has_finished=True 但仍有未完成任务时，必须继续处理而非跳过（防止假完成）."""
+    def test_has_finished_skips_without_fetching_jobs(self):
+        """平台已明确标记 has_finished=True 的章节应直接跳过，不再重复调用 get_job_list."""
+        class CountingChaoxing(DummyChaoxing):
+            def __init__(self, job_info):
+                super().__init__(job_info)
+                self.calls = 0
+
+            def get_job_list(self, course, point):
+                self.calls += 1
+                return super().get_job_list(course, point)
+
         course = {"title": "课程"}
-        point = {"title": "章节", "has_finished": True}
+        point = {"title": "已完成章节", "has_finished": True}
         task = main.ChapterTask(index=0, point=point, course=course)
         config = {
             "speed": 1.0,
@@ -139,12 +148,62 @@ class JobProcessorTestCase(unittest.TestCase):
             "notopen_action": "retry",
             "retry_interval": 0.01,
         }
-        # 任务列表非空（有 unknown 任务会走 ERROR 分支）
-        processor = main.JobProcessor(DummyChaoxing(self._error_job_info()), [task], config)
+        cx = CountingChaoxing(self._error_job_info())
+        processor = main.JobProcessor(cx, [task], config)
         processor.max_tries = 1
         self._run_with_timeout(processor)
-        # 如果该章节被错误跳过，task.tries 会是 0；现在应被处理走 ERROR 重试
-        self.assertGreaterEqual(task.tries, 1)
+        self.assertEqual(cx.calls, 0)
+        self.assertEqual(task.tries, 0)
+        self.assertEqual(task.result, main.ChapterResult.SUCCESS)
+
+    def test_locked_course_runs_chapters_strictly_sequentially(self):
+        """存在锁定章节时，前置章节（含重试）未完成前绝不提前执行后续锁定章节."""
+        events = []
+
+        class SequentialLockChaoxing:
+            def __init__(self):
+                self.rate_limiter = _NoopRateLimiter()
+                self.ch0_attempts = 0
+                self.ch0_done = False
+
+            def get_job_list(self, course, point):
+                pid = point["id"]
+                events.append(pid)
+                if pid == "ch0":
+                    self.ch0_attempts += 1
+                    if self.ch0_attempts == 1:
+                        # 首次失败触发重试，验证重试期间不会跳到 ch1
+                        return [{"type": "unknown"}], {}
+                    self.ch0_done = True
+                    return [], {}
+                if not self.ch0_done:
+                    return [], {"notOpen": True}
+                return [], {}
+
+        course = {"title": "锁定课程"}
+        tasks = [
+            main.ChapterTask(index=0, point={"id": "ch0", "title": "第一章", "has_finished": False, "need_unlock": False}, course=course),
+            main.ChapterTask(index=1, point={"id": "ch1", "title": "第二章", "has_finished": False, "need_unlock": True}, course=course),
+        ]
+        config = {
+            "speed": 1.0,
+            "jobs": 4,
+            "notopen_action": "retry",
+            "retry_interval": 0.01,
+        }
+        cx = SequentialLockChaoxing()
+        processor = main.JobProcessor(cx, tasks, config, sequential=True)
+        processor.max_tries = 3
+        self._run_with_timeout(processor)
+        self.assertEqual(events, ["ch0", "ch0", "ch1"])
+        self.assertEqual(tasks[1].tries, 0)
+        self.assertEqual(tasks[1].result, main.ChapterResult.SUCCESS)
+
+    def test_is_course_locked_detection(self):
+        """hasLocked 或任意章节 need_unlock 均应判定为锁定课程."""
+        self.assertTrue(main.is_course_locked({"hasLocked": True, "points": []}))
+        self.assertTrue(main.is_course_locked({"hasLocked": False, "points": [{"need_unlock": True}]}))
+        self.assertFalse(main.is_course_locked({"hasLocked": False, "points": [{"need_unlock": False}]}))
 
 
 if __name__ == "__main__":

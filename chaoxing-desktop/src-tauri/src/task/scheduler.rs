@@ -53,9 +53,20 @@ impl TaskScheduler {
         work_retry: WorkRetryConfig,
         tasks_per_chapter: u32,
         chapters_per_course: u32,
+        course_has_locked: bool,
         event_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<(), AppError> {
-        let chapter_concurrency = chapters_per_course.max(1).min(8) as usize;
+        let effective_locked = is_course_locked(course_has_locked, points);
+        let chapter_concurrency =
+            resolve_chapter_concurrency(chapters_per_course, course_has_locked, points);
+
+        if effective_locked && chapters_per_course > 1 {
+            tracing::info!(
+                "课程 {} 存在锁定章节，强制按顺序串行执行（已将章节并发度从 {} 降为 1）",
+                course_id,
+                chapters_per_course
+            );
+        }
 
         if chapter_concurrency == 1 || points.len() <= 1 {
             self.run_course_serial(
@@ -377,5 +388,55 @@ async fn process_one_chapter(
             });
             false
         }
+    }
+}
+
+/// 判断课程是否存在需要顺序解锁的锁定章节
+pub fn is_course_locked(course_has_locked: bool, points: &[ChapterPoint]) -> bool {
+    course_has_locked || points.iter().any(|p| p.need_unlock)
+}
+
+/// 按课程锁定状态计算实际章节并发度：锁定课程强制串行（1），未锁定课程按配置 clamp 到 [1, 8]
+pub fn resolve_chapter_concurrency(
+    chapters_per_course: u32,
+    course_has_locked: bool,
+    points: &[ChapterPoint],
+) -> usize {
+    if is_course_locked(course_has_locked, points) {
+        1
+    } else {
+        chapters_per_course.clamp(1, 8) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_point(id: &str, need_unlock: bool) -> ChapterPoint {
+        ChapterPoint {
+            id: id.to_string(),
+            title: format!("章节 {}", id),
+            job_count: 1,
+            has_finished: false,
+            need_unlock,
+        }
+    }
+
+    #[test]
+    fn test_locked_course_forces_serial_concurrency() {
+        let unlocked_points = vec![sample_point("1", false), sample_point("2", false)];
+        assert_eq!(resolve_chapter_concurrency(4, true, &unlocked_points), 1);
+
+        let mixed_points = vec![sample_point("1", false), sample_point("2", true)];
+        assert_eq!(resolve_chapter_concurrency(4, false, &mixed_points), 1);
+    }
+
+    #[test]
+    fn test_unlocked_course_respects_configured_concurrency() {
+        let points = vec![sample_point("1", false), sample_point("2", false)];
+        assert_eq!(resolve_chapter_concurrency(4, false, &points), 4);
+        assert_eq!(resolve_chapter_concurrency(0, false, &points), 1);
+        assert_eq!(resolve_chapter_concurrency(16, false, &points), 8);
     }
 }

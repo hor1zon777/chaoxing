@@ -58,11 +58,15 @@ pub async fn process_chapter(
 ) -> ChapterResult {
     tracing::info!("当前章节: {}", point.title);
 
+    // 平台已明确标记完成的章节直接跳过，避免重复读取任务点
+    if point.has_finished {
+        tracing::info!("章节已完成，跳过读取任务点: {}", point.title);
+        return ChapterResult::Success;
+    }
+
     let delay = rand::thread_rng().gen_range(0.0..0.2);
     tokio::time::sleep(Duration::from_secs_f64(delay)).await;
 
-    // 注意: 不依赖章节列表的 has_finished 标记(它只表示"访问过"，不代表作业已提交)。
-    // 始终拉取任务卡片并以过滤后的未完成任务列表作为可靠信号。
     let (jobs, job_info) =
         match course_card::get_job_list(client, course_id, clazz_id, &point.id, cpi).await {
             Ok(r) => r,
@@ -90,10 +94,6 @@ pub async fn process_chapter(
     };
 
     if filtered_jobs.is_empty() {
-        if point.has_finished {
-            tracing::info!("章节已完成所有任务点: {}", point.title);
-            return ChapterResult::Success;
-        }
         let _ = empty_page::study_emptypage(client, course_id, clazz_id, &point.id, cpi).await;
         return ChapterResult::Success;
     }
@@ -392,5 +392,43 @@ fn emit_job_failed(
             job_name: job.name.clone(),
             error: msg.to_string(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_finished_chapter_skips_immediately_without_network() {
+        let client = HttpClient::new();
+        let point = ChapterPoint {
+            id: "1001".to_string(),
+            title: "已完成章节".to_string(),
+            job_count: 2,
+            has_finished: true,
+            need_unlock: false,
+        };
+        let is_running = Arc::new(AtomicBool::new(true));
+        let is_paused = Arc::new(AtomicBool::new(false));
+
+        let result = process_chapter(
+            &client,
+            "course-1",
+            "clazz-1",
+            "cpi-1",
+            &point,
+            None,
+            1.0,
+            None,
+            WorkRetryConfig::default(),
+            1,
+            None,
+            &is_running,
+            &is_paused,
+        )
+        .await;
+
+        assert_eq!(result, ChapterResult::Success);
     }
 }

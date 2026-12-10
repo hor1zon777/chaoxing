@@ -350,7 +350,13 @@ class ChapterTask:
 
 
 class JobProcessor:
-    def __init__(self, chaoxing: Chaoxing, tasks: list[ChapterTask], config: dict[str, Any]):
+    def __init__(
+        self,
+        chaoxing: Chaoxing,
+        tasks: list[ChapterTask],
+        config: dict[str, Any],
+        sequential: bool | None = None,
+    ):
         """初始化任务处理器."""
         if "jobs" not in config or not config["jobs"]:
             config["jobs"] = 4
@@ -364,11 +370,19 @@ class JobProcessor:
         self.retry_queue: PriorityQueue[ChapterTask] = PriorityQueue()
         self.wait_queue: PriorityQueue[ChapterTask] = PriorityQueue()
         self.threads: list[threading.Thread] = []
-        self.worker_num = config["jobs"]
+        if sequential is None:
+            self.sequential = any(task.point.get("need_unlock", False) for task in tasks)
+        else:
+            self.sequential = bool(sequential)
+        self.worker_num = 1 if self.sequential else config["jobs"]
         self.config = config
         self.retry_interval = config.get("retry_interval", 1.0)
 
     def run(self):
+        if self.sequential:
+            self._run_sequential()
+            return
+
         for task in self.tasks:
             self.task_queue.put(task)
 
@@ -383,6 +397,54 @@ class JobProcessor:
         time.sleep(0.5)
         if hasattr(self.task_queue, "shutdown"):
             self.task_queue.shutdown()
+
+    def _run_sequential(self):
+        """按章节顺序串行执行，确保前置章节完成后再进入后续锁定章节."""
+        for task in sorted(self.tasks):
+            while True:
+                task.result = process_chapter(self.chaoxing, task.course, task.point, self.speed)
+                match task.result:
+                    case ChapterResult.SUCCESS:
+                        logger.debug("Task success: {} - {}", task.course["title"], task.point["title"])
+                        break
+
+                    case ChapterResult.NOT_OPEN:
+                        if self.config["notopen_action"] == "continue":
+                            logger.warning("章节未开启: {} - {}, 正在跳过", task.course["title"], task.point["title"])
+                            break
+
+                        task.tries += 1
+                        if task.tries >= self.max_tries:
+                            logger.error(
+                                "章节未开启: {} - {} 可能由于上一章节的章节检测未完成, 也可能由于该章节因为时效已关闭，"
+                                "请手动检查完成并提交再重试。或者在配置中配置(自动跳过关闭章节/开启题库并启用提交)",
+                                task.course["title"],
+                                task.point["title"],
+                            )
+                            break
+
+                        time.sleep(self.retry_interval)
+
+                    case ChapterResult.ERROR:
+                        task.tries += 1
+                        logger.warning(
+                            "重试任务 {} - {} ({}/{} 次尝试)",
+                            task.course["title"],
+                            task.point["title"],
+                            task.tries,
+                            self.max_tries,
+                        )
+                        if task.tries >= self.max_tries:
+                            logger.error("任务重试次数达到上限: {} - {}", task.course["title"], task.point["title"])
+                            self.failed_tasks.append(task)
+                            break
+
+                        time.sleep(self.retry_interval)
+
+                    case _:
+                        logger.error("任务 {} 的状态无效 {}", task.result, task.point["title"])
+                        self.failed_tasks.append(task)
+                        break
 
     @log_error
     def worker_thread(self):
@@ -450,26 +512,32 @@ class JobProcessor:
             pass
 
 
+def is_course_locked(point_list: dict[str, Any]) -> bool:
+    """判断课程是否存在需要顺序解锁的锁定章节."""
+    if point_list.get("hasLocked", False):
+        return True
+    return any(point.get("need_unlock", False) for point in point_list.get("points", []))
+
+
 def process_chapter(chaoxing: Chaoxing, course: dict[str, Any], point: dict[str, Any], speed: float) -> ChapterResult:
     """处理单个章节"""
     logger.info(f'当前章节: {point["title"]}')
+
+    # 平台已明确标记完成的章节直接跳过，避免重复读取任务点
+    if point.get("has_finished"):
+        logger.info(f'章节：{point["title"]} 已完成所有任务点')
+        return ChapterResult.SUCCESS
 
     # 随机等待，避免请求过快
     chaoxing.rate_limiter.limit_rate(random_time=True, random_min=0, random_max=0.2)
 
     # 获取当前章节的所有任务点
-    # 注意: 不依赖章节列表的 has_finished 标记(它只表示"访问过"，不代表作业已提交)。
-    # decode_course_card 会过滤掉 isPassed 的任务，因此 jobs 为空才是"真正完成"的可靠信号。
     job_info = None
     jobs, job_info = chaoxing.get_job_list(course, point)
 
     # 发现未开放章节, 根据配置处理
     if job_info.get("notOpen", False):
         return ChapterResult.NOT_OPEN
-
-    if point.get("has_finished") and not jobs:
-        logger.info(f'章节：{point["title"]} 已完成所有任务点')
-        return ChapterResult.SUCCESS
 
     # 已经默认处理空任务，此处不需要判断
     if not jobs:
@@ -488,28 +556,32 @@ def process_chapter(chaoxing: Chaoxing, course: dict[str, Any], point: dict[str,
 
 
 def process_course(chaoxing: Chaoxing, course: dict[str, Any], config: dict):
-    """处理单个课程"""
+    """按课程独立调度章节任务（锁定课程严格串行，未锁定课程并发）."""
     logger.info(f"开始学习课程: {course['title']}")
 
     # 获取当前课程的所有章节
     point_list = chaoxing.get_course_point(
         course["courseId"], course["clazzId"], course["cpi"]
     )
-
-    # 为了支持课程任务回滚, 采用下标方式遍历任务点
+    course_locked = is_course_locked(point_list)
 
     _old_format_sizeof = tqdm.format_sizeof
     tqdm.format_sizeof = format_time
-
-    tasks = []
-
-    for i, point in enumerate(point_list["points"]):
-        task = ChapterTask(point=point, index=i, course=course)
-        tasks.append(task)
-    p = JobProcessor(chaoxing, tasks, config)
-    p.run()
-
-    tqdm.format_sizeof = _old_format_sizeof
+    try:
+        tasks = [
+            ChapterTask(point=point, index=i, course=course)
+            for i, point in enumerate(point_list["points"])
+        ]
+        if course_locked:
+            logger.info(f"课程 [{course['title']}] 存在锁定章节，将按章节顺序串行执行")
+        else:
+            logger.info(
+                f"课程 [{course['title']}] 无锁定章节，将按并发度 {config.get('jobs', 4)} 执行"
+            )
+        p = JobProcessor(chaoxing, tasks, config, sequential=course_locked)
+        p.run()
+    finally:
+        tqdm.format_sizeof = _old_format_sizeof
 
 
 def _dedupe_courses(courses):
@@ -643,24 +715,9 @@ def main():
             for course in course_task:
                 sign_in_course(chaoxing, course)
 
-        _old_format_sizeof = tqdm.format_sizeof
-        tqdm.format_sizeof = format_time
-
-        tasks = []
+        # 按课程独立调度，避免不同课程共用队列破坏单课锁定章节的顺序解锁约束
         for course in course_task:
-            logger.info(f"正在读取课程章节: {course['title']}")
-            point_list = chaoxing.get_course_point(
-                course["courseId"], course["clazzId"], course["cpi"]
-            )
-            for i, point in enumerate(point_list["points"]):
-                task = ChapterTask(point=point, index=i, course=course)
-                tasks.append(task)
-
-        # 全局并发执行所有课程的任务点
-        p = JobProcessor(chaoxing, tasks, common_config)
-        p.run()
-
-        tqdm.format_sizeof = _old_format_sizeof
+            process_course(chaoxing, course, common_config)
 
         logger.info("所有课程学习任务已完成")
         notification.send("chaoxing : 所有课程学习任务已完成")
