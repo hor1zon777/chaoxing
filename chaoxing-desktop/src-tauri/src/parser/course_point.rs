@@ -19,6 +19,7 @@ struct Selectors {
     job_count: Selector,
     hover_tips: Selector,
     chuangguan_icon: Selector,
+    finished_icon: Selector,
     id_re: Regex,
 }
 
@@ -33,6 +34,7 @@ fn selectors() -> &'static Selectors {
         job_count: Selector::parse("input.knowledgeJobCount").unwrap(),
         hover_tips: Selector::parse("span.bntHoverTips").unwrap(),
         chuangguan_icon: Selector::parse(".icon-chuangguan").unwrap(),
+        finished_icon: Selector::parse(".icon_yiwanc").unwrap(),
         id_re: Regex::new(r"^cur(\d{1,20})$").unwrap(),
     })
 }
@@ -112,9 +114,13 @@ fn extract_points_from_chapter(
 
         // 提取任务数量和解锁状态
         let mut job_count: u32 = 1; // 默认为 1
+        let mut parsed_job_count: Option<u32> = None;
         if let Some(input) = point.select(&sel.job_count).next() {
             if let Some(val) = input.value().attr("value") {
-                job_count = val.parse().unwrap_or(1);
+                if let Ok(parsed) = val.parse::<u32>() {
+                    job_count = parsed;
+                    parsed_job_count = Some(parsed);
+                }
             }
         }
 
@@ -128,8 +134,11 @@ fn extract_points_from_chapter(
             || tips_text.contains("闯关")
             || point.select(&sel.chuangguan_icon).next().is_some();
 
-        // 判断是否已完成
-        let has_finished = tips_text.contains("已完成");
+        // 官网已完成章节带有 icon_yiwanc 类或 "已完成" 提示（或未锁定且待完成任务数为 0）
+        let has_finished = !need_unlock
+            && (tips_text.contains("已完成")
+                || point.select(&sel.finished_icon).next().is_some()
+                || parsed_job_count == Some(0));
 
         point_list.push(ChapterPoint {
             id: point_id,

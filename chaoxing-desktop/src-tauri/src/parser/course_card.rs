@@ -85,12 +85,78 @@ fn extract_job_info(cards_data: &Value) -> JobInfo {
     }
 }
 
+/// 按超星官网 ueditor.parse.js 与 modules/{work,innerbook,video,pdf}/index.html 的判定规则
+/// 对单个附件卡片进行任务点归属与完成状态判定
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardTaskState {
+    /// 非任务点附件（无 `job: true` 且无顶层 `jobid`，官网不渲染 `ans-job-icon`）
+    NotATask,
+    /// 待完成任务点（官网橙灯）
+    Pending,
+    /// 已完成任务点（官网绿灯 `ans-job-finished`）
+    Completed,
+}
+
+fn is_card_job_active(card: &Value) -> bool {
+    match card.get("job") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    }
+}
+
+fn classify_card_task_state(card: &Value) -> CardTaskState {
+    let card_type = json_str(card, "type").to_lowercase();
+    let is_passed = card
+        .get("isPassed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // 1. 阅读任务：官网通过 isPassed 或 property.read 判定完成
+    if card_type == "read" {
+        let read_done = card
+            .get("property")
+            .and_then(|p| p.get("read"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        return if is_passed || read_done {
+            CardTaskState::Completed
+        } else {
+            CardTaskState::Pending
+        };
+    }
+
+    // 2. 其余任务点（video / workid / document / live）遵循官网绿灯规则：
+    //    - `job == true`：仍为待完成任务点（若显式 `isPassed == true` 则按已完成处理）
+    //    - `job != true` 且存在顶层 `jobid`：官网 `m.jobid && !m.job => greenligth()`，为已完成任务点
+    //      （注意：作业/文档完成后服务端通常仅移除 `job` 字段而不返回 `isPassed`）
+    //    - 既无 `job == true` 又无顶层 `jobid`：官网不展示任务点圆点，属于普通非任务点附件
+    let is_active_job = is_card_job_active(card);
+    let has_top_jobid = !json_str_or_number(card, "jobid").is_empty();
+
+    if is_active_job {
+        if is_passed {
+            CardTaskState::Completed
+        } else {
+            CardTaskState::Pending
+        }
+    } else if has_top_jobid {
+        CardTaskState::Completed
+    } else {
+        CardTaskState::NotATask
+    }
+}
+
 /// 处理所有附件任务卡片
 fn process_attachment_cards(cards: &[Value]) -> Vec<Job> {
     let mut job_list = Vec::new();
 
     for card in cards {
-        let is_completed = card.get("isPassed").and_then(|v| v.as_bool()).unwrap_or(false);
+        let is_completed = match classify_card_task_state(card) {
+            CardTaskState::NotATask => continue,
+            CardTaskState::Pending => false,
+            CardTaskState::Completed => true,
+        };
 
         // 清理 otherInfo 字段中的无效参数（保留第一个 & 之前的部分）
         let other_info = card
@@ -102,25 +168,18 @@ fn process_attachment_cards(cards: &[Value]) -> Vec<Job> {
             .unwrap_or("")
             .to_string();
 
-        // 处理无 job 字段的特殊任务
-        if card.get("job").is_none() || card.get("job") == Some(&Value::Null) {
-            // 部分课程的作业(workid)卡片没有 job 字段，作业ID藏在 property._jobid 中。
-            // 若不处理，这类作业会在解析阶段被丢弃，导致章节"标记已完成但作业从未提交"。
-            if json_str(card, "type").eq_ignore_ascii_case("workid") {
-                job_list.push(process_work_task(card, &other_info, is_completed));
-                continue;
-            }
-            if let Some(read_job) = process_read_task(card, is_completed) {
-                job_list.push(read_job);
-            }
-            continue;
-        }
-
         // 多维度判断任务类型
         let card_type = json_str(card, "type").to_lowercase();
         let property = card.get("property").cloned().unwrap_or(Value::Null);
         let prop_type = json_str(&property, "type").to_lowercase();
         let resource_type = json_str(&property, "resourceType").to_lowercase();
+
+        if card_type == "read" {
+            if let Some(read_job) = process_read_task(card, is_completed) {
+                job_list.push(read_job);
+            }
+            continue;
+        }
 
         // 直播任务特征
         let is_live = card_type.contains("live")
@@ -162,7 +221,7 @@ fn process_read_task(card: &Value, is_completed: bool) -> Option<Job> {
 
     Some(Job {
         job_type: JobType::Read,
-        jobid: json_str(card, "jobid"),
+        jobid: json_str_or_number(card, "jobid"),
         is_completed: is_completed || read_completed,
         name: json_str(&property, "title"),
         otherinfo: json_str(card, "otherInfo"),
@@ -193,8 +252,8 @@ fn process_live_task(card: &Value, other_info: &str, is_completed: bool) -> Opti
         json_str(&property, "name")
     };
 
-    let jobid = if !json_str(card, "jobid").is_empty() {
-        json_str(card, "jobid")
+    let jobid = if !json_str_or_number(card, "jobid").is_empty() {
+        json_str_or_number(card, "jobid")
     } else {
         json_str_or_number(card, "id")
     };
@@ -236,7 +295,7 @@ fn process_video_task(card: &Value, other_info: &str, is_completed: bool) -> Opt
 
     Some(Job {
         job_type: JobType::Video,
-        jobid: json_str(card, "jobid"),
+        jobid: json_str_or_number(card, "jobid"),
         is_completed,
         name: json_str(&property, "name"),
         otherinfo: other_info.to_string(),
@@ -262,7 +321,7 @@ fn process_document_task(card: &Value, other_info: &str, is_completed: bool) -> 
 
     Job {
         job_type: JobType::Document,
-        jobid: json_str(card, "jobid"),
+        jobid: json_str_or_number(card, "jobid"),
         is_completed,
         name: String::new(),
         otherinfo: other_info.to_string(),
@@ -294,9 +353,9 @@ fn process_work_task(card: &Value, other_info: &str, is_completed: bool) -> Job 
     // 作业ID通常在 card["jobid"]，但部分课程（无 job 字段的卡片）藏在 property 中：
     // _jobid = "work-<workid>"，workid 为纯ID。优先用带 work- 前缀的 _jobid。
     let jobid = [
-        json_str(card, "jobid"),
-        json_str(&property, "_jobid"),
-        json_str(&property, "workid"),
+        json_str_or_number(card, "jobid"),
+        json_str_or_number(&property, "_jobid"),
+        json_str_or_number(&property, "workid"),
     ]
     .into_iter()
     .find(|s| !s.is_empty())
@@ -470,34 +529,59 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_work_task_without_job_field_uses_property_jobid() {
+    fn test_official_completion_completed_video_and_work_without_job_field() {
+        // 复刻真实抓包 1.1 章节：
+        // - 视频完成后移除 job 并设置 isPassed: true，保留顶层 jobid
+        // - 作业完成后移除 job 且不返回 isPassed，保留顶层 jobid
         let html = r#"
         <script>
-        mArg = {"attachments":[{"type":"workid","mid":"m002","aid":"a002","otherInfo":"winfo&extra","enc":"wenc2","property":{"title":"第一章作业","_jobid":"work-9988","workid":"9988"}}],"defaults":{}};
+        mArg = {"attachments":[
+            {"type":"video","jobid":"1404350242538","mid":"m1","objectId":"o1","aid":"a1","otherInfo":"info1","isPassed":true,"property":{"name":"TS002A1-71A1.mp4"}},
+            {"type":"workid","jobid":"work-d4492116","mid":"m2","aid":"a2","otherInfo":"info2","enc":"e2","property":{"title":"手法的突破","_jobid":"work-d4492116","workid":"d4492116"}}
+        ],"defaults":{}};
         </script>
         "#;
 
         let (jobs, _) = parse_course_card(html).unwrap();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].job_type, JobType::Work);
-        assert_eq!(jobs[0].jobid, "work-9988");
-        assert_eq!(jobs[0].otherinfo, "winfo");
-        assert_eq!(jobs[0].enc, "wenc2");
-        assert!(!jobs[0].is_completed);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].job_type, JobType::Video);
+        assert!(jobs[0].is_completed);
+        assert_eq!(jobs[1].job_type, JobType::Work);
+        assert_eq!(jobs[1].jobid, "work-d4492116");
+        assert!(jobs[1].is_completed);
     }
 
     #[test]
-    fn test_parse_work_task_fallback_to_property_workid() {
+    fn test_official_non_task_attachment_without_job_and_jobid_is_ignored() {
+        // 既无 job: true 又无顶层 jobid 的附件在官网无任务点圆点，不应作为任务点展示
         let html = r#"
         <script>
-        mArg = {"attachments":[{"type":"workid","mid":"m003","property":{"workid":"7766"}}],"defaults":{}};
+        mArg = {"attachments":[
+            {"type":"workid","mid":"m002","aid":"a002","otherInfo":"winfo&extra","enc":"wenc2","property":{"title":"非任务点练习","_jobid":"work-9988","workid":"9988"}},
+            {"type":"video","mid":"m003","objectId":"o003","property":{"name":"参考视频.mp4"}},
+            {"type":"document","mid":"m004","property":{"objectid":"doc1","name":"参考讲义.pdf"}}
+        ],"defaults":{}};
+        </script>
+        "#;
+
+        let (jobs, _) = parse_course_card(html).unwrap();
+        assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn test_official_completed_document_with_jobid_and_false_job() {
+        let html = r#"
+        <script>
+        mArg = {"attachments":[
+            {"type":"document","jobid":"doc-1","job":false,"mid":"m1","property":{"objectid":"o1"}}
+        ],"defaults":{}};
         </script>
         "#;
 
         let (jobs, _) = parse_course_card(html).unwrap();
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].job_type, JobType::Work);
-        assert_eq!(jobs[0].jobid, "7766");
+        assert_eq!(jobs[0].job_type, JobType::Document);
+        assert!(jobs[0].is_completed);
     }
 
     #[test]

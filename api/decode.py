@@ -143,8 +143,10 @@ def _extract_points_from_chapter(chapter_unit) -> List[Dict[str, Any]]:
         ):
             need_unlock = True
 
-        # 判断是否已完成
-        is_finished = "已完成" in tips_text
+        # 判断是否已完成（官网通过 "已完成" 提示或 .icon_yiwanc 图标标记）
+        is_finished = (not need_unlock) and (
+            "已完成" in tips_text or point.select_one(".icon_yiwanc") is not None
+        )
 
         point_detail = {
             "id": point_id,
@@ -221,33 +223,51 @@ def _extract_job_info(cards_data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _is_card_job_active(card: Dict[str, Any]) -> bool:
+    """判断附件卡片的 job 字段是否为待完成状态（True / 1）."""
+    job_val = card.get("job")
+    return job_val is True or job_val == 1
+
+
+def _is_card_completed_or_non_task(card: Dict[str, Any]) -> bool:
+    """按超星官网绿灯规则判断附件卡片是否已完成或非任务点（True 表示跳过，False 表示待完成）."""
+    card_type = str(card.get("type", "")).lower()
+    is_passed = bool(card.get("isPassed", False))
+
+    if card_type == "read":
+        read_done = bool((card.get("property") or {}).get("read", False))
+        return is_passed or read_done
+
+    is_active_job = _is_card_job_active(card)
+    has_top_jobid = bool(card.get("jobid"))
+
+    if is_active_job:
+        return is_passed
+    if has_top_jobid:
+        # 官网 modules/work/index.html & innerbook/index.html: m.jobid && !m.job => greenligth()
+        return True
+    # 既无 job=True 又无顶层 jobid 的附件在官网不显示任务点圆点（非任务点附件）
+    return True
+
+
 def _process_attachment_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    处理所有附件任务卡片，强化直播任务识别逻辑
+    处理所有附件任务卡片，按超星官网规则过滤已完成任务点与非任务点附件
     
     Args:
         cards: 附件任务卡片列表
         
     Returns:
-        处理后的任务列表
+        待完成的任务列表
     """
     job_list = []
 
     for index, card in enumerate(cards):
-        # 跳过已通过的任务
-        if card.get("isPassed", False):
+        if _is_card_completed_or_non_task(card):
             continue
 
-        # 处理无job字段的特殊任务
-        if card.get("job") is None:
-            # 部分课程的作业(workid)卡片没有 job 字段，作业ID藏在 property._jobid 中。
-            # 若不处理，这类作业会在解析阶段被丢弃，导致章节"标记已完成但作业从未提交"。
-            if card.get("type", "").lower() == "workid":
-                work_job = _process_work_task(card)
-                if work_job:
-                    job_list.append(work_job)
-                continue
-            # 尝试识别阅读任务
+        card_type = str(card.get("type", "")).lower()
+        if card_type == "read":
             read_job = _process_read_task(card)
             if read_job:
                 job_list.append(read_job)
@@ -261,10 +281,9 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any
             logger.trace(f"New info: {card['otherInfo']}")
 
         # 多维度判断是否为直播任务
-        card_type = card.get("type", "").lower()
-        property_data = card.get("property", {})
-        prop_type = property_data.get("type", "").lower()
-        resource_type = property_data.get("resourceType", "").lower()
+        property_data = card.get("property", {}) or {}
+        prop_type = str(property_data.get("type", "")).lower()
+        resource_type = str(property_data.get("resourceType", "")).lower()
 
         # 直播任务特征：包含liveId、streamName等字段，
         # 或类型标识包含live（因为live和video有点类似，怕超星又搞出什么幺蛾子就加了一些关键字识别）
