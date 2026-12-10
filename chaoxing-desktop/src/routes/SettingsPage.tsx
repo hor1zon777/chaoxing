@@ -354,6 +354,13 @@ export function SettingsPage() {
                     <Form.Item label="最小请求间隔 (秒)" name="aiMinInterval">
                       <InputNumber min={0} max={60} style={{ width: "100%" }} />
                     </Form.Item>
+                    <Form.Item
+                      label="未返回答案重试次数"
+                      name="aiRetryTimes"
+                      tooltip="AI 大模型未返回有效答案时的重试次数（不含首次请求，0 表示不重试）。重试全部失败后该题将使用随机答案，本作业剩余题目仍继续尝试 AI，本作业结束后本次运行后续所有作业任务将被跳过。"
+                    >
+                      <InputNumber min={0} max={10} style={{ width: "100%" }} />
+                    </Form.Item>
                     <Form.Item label="启动时检查 LLM 连接" name="checkLlmConnection" valuePropName="checked">
                       <Switch />
                     </Form.Item>

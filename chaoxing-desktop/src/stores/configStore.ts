@@ -28,6 +28,7 @@ const defaultConfig: AppConfig = {
   aiModel: "",
   aiProxy: "",
   aiMinInterval: 3,
+  aiRetryTimes: 3,
   siliconflowKey: "",
   siliconflowModel: "deepseek-ai/DeepSeek-R1",
   siliconflowEndpoint: "https://api.siliconflow.cn/v1/chat/completions",

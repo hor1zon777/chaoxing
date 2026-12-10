@@ -165,6 +165,11 @@ pub async fn import_ini(
     if let Some(v) = ini.get("tiku", "min_interval_seconds") {
         config.ai_min_interval = v.parse().unwrap_or(3);
     }
+    if let Some(v) = ini.get("tiku", "ai_retry_times") {
+        if let Ok(parsed) = v.parse::<u32>() {
+            config.ai_retry_times = parsed;
+        }
+    }
     if let Some(v) = ini.get("tiku", "siliconflow_key") {
         config.siliconflow_key = v;
     }

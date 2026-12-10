@@ -30,6 +30,8 @@ export interface AppConfig {
   aiProxy: string;
   /** AI 最小请求间隔 (秒)，后端按秒解析（Duration::from_secs） */
   aiMinInterval: number;
+  /** AI 未返回答案时的重试次数（不含首次请求，0 表示不重试） */
+  aiRetryTimes: number;
   /** SiliconFlow 密钥 */
   siliconflowKey: string;
   /** SiliconFlow 模型 */

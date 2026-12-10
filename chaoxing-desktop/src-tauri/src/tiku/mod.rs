@@ -13,6 +13,7 @@ pub mod siliconflow;
 pub mod yanxi;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -191,6 +192,7 @@ fn build_single_provider(name: &str, config: &AppConfig) -> TikuProvider {
                     &config.ai_model,
                     &config.ai_proxy,
                     config.ai_min_interval,
+                    config.ai_retry_times,
                 ))
             }
         }
@@ -204,6 +206,7 @@ fn build_single_provider(name: &str, config: &AppConfig) -> TikuProvider {
                     &config.siliconflow_key,
                     &config.siliconflow_model,
                     config.ai_min_interval,
+                    config.ai_retry_times,
                 ))
             }
         }
@@ -226,6 +229,8 @@ pub struct TikuManager {
     pub true_list: Vec<String>,
     pub false_list: Vec<String>,
     pub delay: f64,
+    pub ai_retry_times: u32,
+    skip_subsequent_works: AtomicBool,
 }
 
 impl TikuManager {
@@ -291,6 +296,8 @@ impl TikuManager {
             true_list,
             false_list,
             delay: config.tiku_delay,
+            ai_retry_times: config.ai_retry_times,
+            skip_subsequent_works: AtomicBool::new(false),
         }
     }
 
@@ -337,24 +344,15 @@ impl TikuManager {
         // 多题库回退时逐个查询并单独校验，任一子题库类型不符则继续回退下一个
         if let TikuProvider::Fallback(ref providers) = self.provider {
             for provider in providers {
-                if let Some(raw) = provider
-                    .query_with_feedback(&title, q_type, options, feedback)
+                if let Some(answer) = self
+                    .query_single_provider(provider, &title, q_type, options, feedback)
                     .await
                 {
-                    let answer = raw.trim().to_string();
-                    tracing::info!("从{}获取答案: {} -> {}", provider.name(), title, answer);
-                    if answer_check::check_answer(&answer, q_type, &self.true_list, &self.false_list) {
-                        self.cache.set(&title, &answer).await;
-                        return QueryResult {
-                            answer: Some(answer),
-                            source: "tiku".to_string(),
-                        };
-                    } else {
-                        tracing::info!(
-                            "从{}获取到的答案类型与题目类型不符，继续尝试下一个题库",
-                            provider.name()
-                        );
-                    }
+                    self.cache.set(&title, &answer).await;
+                    return QueryResult {
+                        answer: Some(answer),
+                        source: "tiku".to_string(),
+                    };
                 }
             }
             tracing::error!("从多题库回退获取答案失败: {}", title);
@@ -365,32 +363,15 @@ impl TikuManager {
         }
 
         // 单题库查询
-        let result = self
-            .provider
-            .query_with_feedback(&title, q_type, options, feedback)
-            .await;
-        if let Some(ref answer) = result {
-            let answer = answer.trim().to_string();
-            tracing::info!(
-                "从{}获取答案: {} -> {}",
-                self.provider.name(),
-                title,
-                answer
-            );
-
-            // 验证答案
-            if answer_check::check_answer(&answer, q_type, &self.true_list, &self.false_list) {
-                self.cache.set(&title, &answer).await;
-                return QueryResult {
-                    answer: Some(answer),
-                    source: "tiku".to_string(),
-                };
-            } else {
-                tracing::info!(
-                    "从{}获取到的答案类型与题目类型不符，已舍弃",
-                    self.provider.name()
-                );
-            }
+        if let Some(answer) = self
+            .query_single_provider(&self.provider, &title, q_type, options, feedback)
+            .await
+        {
+            self.cache.set(&title, &answer).await;
+            return QueryResult {
+                answer: Some(answer),
+                source: "tiku".to_string(),
+            };
         } else {
             tracing::error!("从{}获取答案失败: {}", self.provider.name(), title);
         }
@@ -398,6 +379,56 @@ impl TikuManager {
         QueryResult {
             answer: None,
             source: "none".to_string(),
+        }
+    }
+
+    /// 查询单个子题库并校验答案类型（AI/SiliconFlow 校验失败也会纳入重试预算）
+    async fn query_single_provider(
+        &self,
+        provider: &TikuProvider,
+        title: &str,
+        q_type: &str,
+        options: &str,
+        feedback: Option<&[String]>,
+    ) -> Option<String> {
+        let true_list = &self.true_list;
+        let false_list = &self.false_list;
+
+        match provider {
+            TikuProvider::Ai(t) => {
+                let ans = t
+                    .query_with_feedback_checked(title, q_type, options, feedback, |a| {
+                        answer_check::check_answer(a, q_type, true_list, false_list)
+                    })
+                    .await?;
+                tracing::info!("从{}获取答案: {} -> {}", provider.name(), title, ans);
+                Some(ans)
+            }
+            TikuProvider::SiliconFlow(t) => {
+                let ans = t
+                    .query_with_feedback_checked(title, q_type, options, feedback, |a| {
+                        answer_check::check_answer(a, q_type, true_list, false_list)
+                    })
+                    .await?;
+                tracing::info!("从{}获取答案: {} -> {}", provider.name(), title, ans);
+                Some(ans)
+            }
+            _ => {
+                let raw = provider
+                    .query_with_feedback(title, q_type, options, feedback)
+                    .await?;
+                let answer = raw.trim().to_string();
+                tracing::info!("从{}获取答案: {} -> {}", provider.name(), title, answer);
+                if answer_check::check_answer(&answer, q_type, true_list, false_list) {
+                    Some(answer)
+                } else {
+                    tracing::info!(
+                        "从{}获取到的答案类型与题目类型不符，已舍弃",
+                        provider.name()
+                    );
+                    None
+                }
+            }
         }
     }
 
@@ -440,6 +471,21 @@ impl TikuManager {
     /// 当前题库是否为 AI 大模型题库
     pub fn is_ai_provider(&self) -> bool {
         self.provider.is_ai_provider()
+    }
+
+    /// AI 大模型重试次数配置（不含首次请求）
+    pub fn ai_retry_times(&self) -> u32 {
+        self.ai_retry_times
+    }
+
+    /// 标记本次运行后续所有作业任务均跳过（AI 重试全部失败后触发）
+    pub fn mark_skip_subsequent_works(&self) {
+        self.skip_subsequent_works.store(true, Ordering::SeqCst);
+    }
+
+    /// 是否已触发跳过后续作业任务的熔断标记
+    pub fn should_skip_subsequent_works(&self) -> bool {
+        self.skip_subsequent_works.load(Ordering::SeqCst)
     }
 
     /// 初始化（LIKE 知识库需要获取余额）
@@ -564,5 +610,25 @@ mod tests {
         config.tiku_submit = false;
         let manager2 = TikuManager::from_config(&config);
         assert_eq!(manager2.get_submit_flag(), "1");
+    }
+
+    #[test]
+    fn test_ai_retry_times_and_skip_subsequent_works_flag() {
+        let config = AppConfig {
+            tiku_provider: "AI".to_string(),
+            ai_endpoint: "https://example.com/v1".to_string(),
+            ai_key: "sk-test".to_string(),
+            ai_retry_times: 5,
+            ..Default::default()
+        };
+        let manager = TikuManager::from_config(&config);
+        assert_eq!(manager.ai_retry_times(), 5);
+        assert!(!manager.should_skip_subsequent_works());
+        manager.mark_skip_subsequent_works();
+        assert!(manager.should_skip_subsequent_works());
+
+        // 新的任务运行创建新实例时自动恢复
+        let fresh_manager = TikuManager::from_config(&config);
+        assert!(!fresh_manager.should_skip_subsequent_works());
     }
 }

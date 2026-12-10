@@ -9,6 +9,7 @@ export type TaskEventType =
   | "chapterRetrying"
   | "jobStarted"
   | "jobCompleted"
+  | "jobSkipped"
   | "jobFailed"
   | "videoProgress"
   | "liveProgress"
@@ -101,6 +102,17 @@ export interface JobCompletedEvent extends BaseTaskEvent {
   jobType: string;
 }
 
+/** 任务跳过事件 */
+export interface JobSkippedEvent extends BaseTaskEvent {
+  type: "jobSkipped";
+  courseId: string;
+  chapterId: string;
+  jobId: string;
+  jobName: string;
+  jobType: string;
+  reason: string;
+}
+
 /** 任务失败事件 */
 export interface JobFailedEvent extends BaseTaskEvent {
   type: "jobFailed";
@@ -174,6 +186,7 @@ export type TaskEvent =
   | ChapterRetryingEvent
   | JobStartedEvent
   | JobCompletedEvent
+  | JobSkippedEvent
   | JobFailedEvent
   | VideoProgressEvent
   | LiveProgressEvent

@@ -31,13 +31,21 @@ pub struct TikuAi {
     model: String,
     proxy: String,
     min_interval_secs: u32,
+    retry_times: u32,
     last_request_time: Mutex<Option<Instant>>,
     client: Client,
 }
 
 impl TikuAi {
     /// 从配置创建
-    pub fn new(endpoint: &str, key: &str, model: &str, proxy: &str, min_interval: u32) -> Self {
+    pub fn new(
+        endpoint: &str,
+        key: &str,
+        model: &str,
+        proxy: &str,
+        min_interval: u32,
+        retry_times: u32,
+    ) -> Self {
         let client = if !proxy.is_empty() {
             match reqwest::Proxy::all(proxy) {
                 Ok(p) => Client::builder()
@@ -72,9 +80,15 @@ impl TikuAi {
             model: model.to_string(),
             proxy: proxy.to_string(),
             min_interval_secs: min_interval,
+            retry_times,
             last_request_time: Mutex::new(None),
             client,
         }
+    }
+
+    /// 配置的重试次数（不含首次请求）
+    pub fn retry_times(&self) -> u32 {
+        self.retry_times
     }
 
     /// 查询题目答案
@@ -93,6 +107,22 @@ impl TikuAi {
         options: &str,
         feedback: Option<&[String]>,
     ) -> Option<String> {
+        self.query_with_feedback_checked(title, q_type, options, feedback, |_| true)
+            .await
+    }
+
+    /// 查询题目答案（支持错题反馈与答案校验，未返回有效答案时按 retry_times 重试）
+    pub async fn query_with_feedback_checked<F>(
+        &self,
+        title: &str,
+        q_type: &str,
+        options: &str,
+        feedback: Option<&[String]>,
+        mut validate: F,
+    ) -> Option<String>
+    where
+        F: FnMut(&str) -> bool,
+    {
         // 去除选项字母前缀，防止大模型直接输出字母而非内容
         let re = option_letter_re();
         let cleaned_options: Vec<String> = options
@@ -133,6 +163,33 @@ impl TikuAi {
         }
         messages.push(serde_json::json!({ "role": "user", "content": user_content }));
 
+        for attempt in 0..=self.retry_times {
+            if attempt > 0 {
+                tracing::warn!(
+                    "AI 大模型未返回有效答案，正在进行第 {}/{} 次重试: {}",
+                    attempt,
+                    self.retry_times,
+                    title
+                );
+            }
+
+            if let Some(raw) = self.query_once(&messages).await {
+                let answer = raw.trim().to_string();
+                if !answer.is_empty() && validate(&answer) {
+                    return Some(answer);
+                }
+                tracing::warn!(
+                    "AI 大模型返回的答案类型与题目类型不符，已舍弃: {}",
+                    title
+                );
+            }
+        }
+
+        None
+    }
+
+    /// 执行单次 OpenAI 兼容请求并解析答案
+    async fn query_once(&self, messages: &[serde_json::Value]) -> Option<String> {
         // 等待请求间隔
         self.wait_for_interval().await;
 
@@ -378,7 +435,7 @@ mod tests {
 
     #[test]
     fn test_parse_ai_response() {
-        let ai = TikuAi::new("http://localhost", "key", "model", "", 0);
+        let ai = TikuAi::new("http://localhost", "key", "model", "", 0, 0);
         let content = r#"{"Answer": ["选项A内容"]}"#;
         assert_eq!(ai.parse_ai_response(content), Some("选项A内容".to_string()));
     }
@@ -425,7 +482,7 @@ mod tests {
 
     #[test]
     fn test_parse_ai_response_multiple() {
-        let ai = TikuAi::new("http://localhost", "key", "model", "", 0);
+        let ai = TikuAi::new("http://localhost", "key", "model", "", 0, 0);
         let content = r#"{"Answer": ["答案1", "答案2"]}"#;
         assert_eq!(
             ai.parse_ai_response(content),
@@ -435,7 +492,7 @@ mod tests {
 
     #[test]
     fn test_parse_ai_response_invalid() {
-        let ai = TikuAi::new("http://localhost", "key", "model", "", 0);
+        let ai = TikuAi::new("http://localhost", "key", "model", "", 0, 0);
         assert!(ai.parse_ai_response("这不是JSON").is_none());
     }
 
@@ -445,5 +502,126 @@ mod tests {
         assert_eq!(re.replace("A 选项内容", "").as_ref(), "选项内容");
         assert_eq!(re.replace("B选项内容", "").as_ref(), "选项内容");
         assert_eq!(re.replace("C  选项", "").as_ref(), "选项"); // \s* 贪婪匹配所有空格
+    }
+
+    async fn spawn_mock_ai_server(
+        responses: Vec<(u16, String)>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = counter.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = counter_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let (status, body) = responses
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| (500, "{}".to_string()));
+                let reason = if status == 200 { "OK" } else { "Internal Server Error" };
+                let http_resp = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    reason,
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        (format!("http://{}", addr), counter)
+    }
+
+    fn openai_ok_body(content: &str) -> String {
+        serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": content
+                }
+            }]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_retry_succeeds_after_failures() {
+        use std::sync::atomic::Ordering;
+
+        let (endpoint, counter) = spawn_mock_ai_server(vec![
+            (500, "{}".to_string()),
+            (200, openai_ok_body("不是合法JSON")),
+            (200, openai_ok_body(r#"{"Answer": ["选项A"]}"#)),
+        ])
+        .await;
+
+        let ai = TikuAi::new(&endpoint, "key", "model", "", 0, 2);
+        let ans = ai.query("测试题", "single", "A 选项A\nB 选项B").await;
+        assert_eq!(ans, Some("选项A".to_string()));
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_retry_exhausted_returns_none() {
+        use std::sync::atomic::Ordering;
+
+        let (endpoint, counter) = spawn_mock_ai_server(vec![
+            (500, "{}".to_string()),
+            (200, openai_ok_body("")),
+            (200, openai_ok_body(r#"{"Answer": []}"#)),
+        ])
+        .await;
+
+        let ai = TikuAi::new(&endpoint, "key", "model", "", 0, 2);
+        let ans = ai.query("测试题", "single", "A 选项A\nB 选项B").await;
+        assert!(ans.is_none());
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_retry_zero_only_attempts_once() {
+        use std::sync::atomic::Ordering;
+
+        let (endpoint, counter) = spawn_mock_ai_server(vec![
+            (500, "{}".to_string()),
+            (200, openai_ok_body(r#"{"Answer": ["选项A"]}"#)),
+        ])
+        .await;
+
+        let ai = TikuAi::new(&endpoint, "key", "model", "", 0, 0);
+        let ans = ai.query("测试题", "single", "A 选项A\nB 选项B").await;
+        assert!(ans.is_none());
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_retry_when_validator_rejects_answer() {
+        use std::sync::atomic::Ordering;
+
+        let (endpoint, counter) = spawn_mock_ai_server(vec![
+            (200, openai_ok_body(r#"{"Answer": ["正确"]}"#)),
+            (200, openai_ok_body(r#"{"Answer": ["选项B"]}"#)),
+        ])
+        .await;
+
+        let ai = TikuAi::new(&endpoint, "key", "model", "", 0, 2);
+        let ans = ai
+            .query_with_feedback_checked("测试题", "single", "A 选项A\nB 选项B", None, |a| {
+                a != "正确"
+            })
+            .await;
+        assert_eq!(ans, Some("选项B".to_string()));
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
 }

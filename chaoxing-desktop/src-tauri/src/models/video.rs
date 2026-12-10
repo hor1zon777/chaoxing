@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum StudyResult {
     Success,
+    Skipped,
     Forbidden,
     Error,
     Timeout,
@@ -12,7 +13,7 @@ pub enum StudyResult {
 
 impl StudyResult {
     pub fn is_success(&self) -> bool {
-        matches!(self, StudyResult::Success)
+        matches!(self, StudyResult::Success | StudyResult::Skipped)
     }
 
     pub fn is_failure(&self) -> bool {

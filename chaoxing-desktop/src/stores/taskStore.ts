@@ -315,6 +315,24 @@ export const useTaskStore = create<TaskState>((set, get) => ({
         break;
       }
 
+      case "jobSkipped": {
+        set((state) => {
+          const prev = state.courseProgress[event.courseId];
+          if (!prev) return {};
+          return {
+            courseProgress: {
+              ...state.courseProgress,
+              [event.courseId]: {
+                ...prev,
+                completedJobs: prev.completedJobs + 1,
+              },
+            },
+          };
+        });
+        addLog("warn", `任务跳过: ${event.jobName} (${event.reason})`);
+        break;
+      }
+
       case "jobFailed": {
         addLog("error", `任务失败: ${event.jobName} - ${event.error}`);
         break;

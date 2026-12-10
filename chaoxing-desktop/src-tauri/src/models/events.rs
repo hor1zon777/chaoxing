@@ -55,6 +55,14 @@ pub enum TaskEvent {
         job_name: String,
         job_type: String,
     },
+    JobSkipped {
+        course_id: String,
+        chapter_id: String,
+        job_id: String,
+        job_name: String,
+        job_type: String,
+        reason: String,
+    },
     JobFailed {
         course_id: String,
         chapter_id: String,

@@ -35,6 +35,7 @@ pub enum ChapterResult {
 
 enum JobOutcome {
     Ok,
+    Skipped,
     Cancelled,
     Failed(String),
 }
@@ -175,6 +176,13 @@ async fn run_jobs_serial(
 
         match classify_outcome(&result) {
             JobOutcome::Ok => emit_job_completed(event_tx, course_id, chapter_id, job),
+            JobOutcome::Skipped => emit_job_skipped(
+                event_tx,
+                course_id,
+                chapter_id,
+                job,
+                "AI 未返回答案，已跳过后续作业",
+            ),
             JobOutcome::Cancelled => return ChapterResult::Cancelled,
             JobOutcome::Failed(msg) => {
                 emit_job_failed(event_tx, course_id, chapter_id, job, &msg);
@@ -300,6 +308,13 @@ async fn run_jobs_parallel(
 
         match classify_outcome(&result) {
             JobOutcome::Ok => emit_job_completed(event_tx, course_id, chapter_id, &job),
+            JobOutcome::Skipped => emit_job_skipped(
+                event_tx,
+                course_id,
+                chapter_id,
+                &job,
+                "AI 未返回答案，已跳过后续作业",
+            ),
             JobOutcome::Cancelled => {
                 cancelled = true;
             }
@@ -359,6 +374,7 @@ fn filter_chapter_jobs(
 fn classify_outcome(result: &Result<StudyResult, AppError>) -> JobOutcome {
     match result {
         Ok(StudyResult::Cancelled) => JobOutcome::Cancelled,
+        Ok(StudyResult::Skipped) => JobOutcome::Skipped,
         Ok(r) if r.is_failure() => JobOutcome::Failed(format!("{:?}", r)),
         Ok(_) => JobOutcome::Ok,
         Err(e) => JobOutcome::Failed(e.to_string()),
@@ -395,6 +411,25 @@ fn emit_job_completed(
             job_id: job.jobid.clone(),
             job_name: job.name.clone(),
             job_type: format!("{:?}", job.job_type),
+        });
+    }
+}
+
+fn emit_job_skipped(
+    event_tx: Option<&tokio::sync::mpsc::UnboundedSender<TaskEvent>>,
+    course_id: &str,
+    chapter_id: &str,
+    job: &Job,
+    reason: &str,
+) {
+    if let Some(tx) = event_tx {
+        let _ = tx.send(TaskEvent::JobSkipped {
+            course_id: course_id.to_string(),
+            chapter_id: chapter_id.to_string(),
+            job_id: job.jobid.clone(),
+            job_name: job.name.clone(),
+            job_type: format!("{:?}", job.job_type),
+            reason: reason.to_string(),
         });
     }
 }

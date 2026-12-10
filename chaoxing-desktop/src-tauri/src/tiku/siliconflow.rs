@@ -24,24 +24,37 @@ pub struct TikuSiliconFlow {
     api_key: String,
     model_name: String,
     min_interval_secs: u32,
+    retry_times: u32,
     last_request_time: Mutex<Option<Instant>>,
     client: Client,
 }
 
 impl TikuSiliconFlow {
     /// 从配置创建
-    pub fn new(endpoint: &str, api_key: &str, model_name: &str, min_interval: u32) -> Self {
+    pub fn new(
+        endpoint: &str,
+        api_key: &str,
+        model_name: &str,
+        min_interval: u32,
+        retry_times: u32,
+    ) -> Self {
         Self {
             endpoint: endpoint.to_string(),
             api_key: api_key.to_string(),
             model_name: model_name.to_string(),
             min_interval_secs: min_interval,
+            retry_times,
             last_request_time: Mutex::new(None),
             client: Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .unwrap_or_default(),
         }
+    }
+
+    /// 配置的重试次数（不含首次请求）
+    pub fn retry_times(&self) -> u32 {
+        self.retry_times
     }
 
     /// 查询题目答案
@@ -60,6 +73,22 @@ impl TikuSiliconFlow {
         options: &str,
         feedback: Option<&[String]>,
     ) -> Option<String> {
+        self.query_with_feedback_checked(title, q_type, options, feedback, |_| true)
+            .await
+    }
+
+    /// 查询题目答案（支持错题反馈与答案校验，未返回有效答案时按 retry_times 重试）
+    pub async fn query_with_feedback_checked<F>(
+        &self,
+        title: &str,
+        q_type: &str,
+        options: &str,
+        feedback: Option<&[String]>,
+        mut validate: F,
+    ) -> Option<String>
+    where
+        F: FnMut(&str) -> bool,
+    {
         // 构造系统提示词（与 Python 完全一致）
         let system_prompt = match q_type {
             "single" => {
@@ -86,6 +115,33 @@ impl TikuSiliconFlow {
         }
         messages.push(serde_json::json!({ "role": "user", "content": format!("题目：{}\n选项：{}", title, options) }));
 
+        for attempt in 0..=self.retry_times {
+            if attempt > 0 {
+                tracing::warn!(
+                    "硅基流动大模型未返回有效答案，正在进行第 {}/{} 次重试: {}",
+                    attempt,
+                    self.retry_times,
+                    title
+                );
+            }
+
+            if let Some(raw) = self.query_once(&messages).await {
+                let answer = raw.trim().to_string();
+                if !answer.is_empty() && validate(&answer) {
+                    return Some(answer);
+                }
+                tracing::warn!(
+                    "硅基流动大模型返回的答案类型与题目类型不符，已舍弃: {}",
+                    title
+                );
+            }
+        }
+
+        None
+    }
+
+    /// 执行单次硅基流动 API 请求并解析答案
+    async fn query_once(&self, messages: &[serde_json::Value]) -> Option<String> {
         // 等待请求间隔
         self.wait_for_interval().await;
 
@@ -289,6 +345,7 @@ mod tests {
             "key",
             "model",
             0,
+            0,
         );
         let result = sf.parse_response(r#"{"Answer": ["选项内容"]}"#);
         assert_eq!(result, Some("选项内容".to_string()));
@@ -301,6 +358,7 @@ mod tests {
             "key",
             "model",
             0,
+            0,
         );
         let result = sf.parse_response("```json\n{\"Answer\": [\"正确\"]}\n```");
         assert_eq!(result, Some("正确".to_string()));
@@ -312,6 +370,7 @@ mod tests {
             "https://api.siliconflow.cn/v1/chat/completions",
             "key",
             "model",
+            0,
             0,
         );
         assert!(sf.parse_response("invalid json").is_none());

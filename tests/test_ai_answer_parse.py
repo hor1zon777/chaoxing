@@ -31,7 +31,7 @@ class MessageAnswerTextTest(unittest.TestCase):
         self.assertEqual(message_answer_text(SimpleNamespace()), '')
 
 
-def _make_ai():
+def _make_ai(retry_times='0'):
     ai = AI()
     ai.config_set({
         'endpoint': 'http://127.0.0.1:9/v1',
@@ -39,6 +39,7 @@ def _make_ai():
         'model': 'test-model',
         'http_proxy': '',
         'min_interval_seconds': '0',
+        'ai_retry_times': str(retry_times),
     })
     ai._init_tiku()
     return ai
@@ -83,6 +84,99 @@ class AIQueryTest(unittest.TestCase):
         self.assertIn('JSONDecodeError', logged)
         self.assertIn('长度', logged)
         self.assertNotIn('张三', logged)
+
+    def test_retry_succeeds_after_failures(self):
+        client = mock.MagicMock()
+        client.chat.completions.create.side_effect = [
+            RuntimeError('timeout'),
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='无效', reasoning_content=None))]),
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=ANSWER_JSON, reasoning_content=None))]),
+        ]
+        with mock.patch('api.answer.OpenAI', return_value=client):
+            result = _make_ai(retry_times=2)._query(self.Q_INFO)
+        self.assertEqual(result, '光合作用')
+        self.assertEqual(client.chat.completions.create.call_count, 3)
+
+    def test_retry_exhausted_returns_none(self):
+        client = mock.MagicMock()
+        client.chat.completions.create.side_effect = [
+            RuntimeError('502'),
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='', reasoning_content=None))]),
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"Answer": []}', reasoning_content=None))]),
+        ]
+        with mock.patch('api.answer.OpenAI', return_value=client):
+            result = _make_ai(retry_times=2)._query(self.Q_INFO)
+        self.assertIsNone(result)
+        self.assertEqual(client.chat.completions.create.call_count, 3)
+
+    def test_retry_zero_only_attempts_once(self):
+        client = mock.MagicMock()
+        client.chat.completions.create.side_effect = [
+            RuntimeError('502'),
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=ANSWER_JSON, reasoning_content=None))]),
+        ]
+        with mock.patch('api.answer.OpenAI', return_value=client):
+            result = _make_ai(retry_times=0)._query(self.Q_INFO)
+        self.assertIsNone(result)
+        self.assertEqual(client.chat.completions.create.call_count, 1)
+
+
+class StudyWorkAiSkipTest(unittest.TestCase):
+    def test_finishes_current_work_and_skips_subsequent_works(self):
+        from api.base import Chaoxing, StudyResult
+
+        ai = _make_ai(retry_times=1)
+        ai.SUBMIT = True
+        ai.COVER_RATE = 0.0
+        ai.query_all = mock.MagicMock(return_value=[None, '呼吸作用'])
+
+        cx = Chaoxing(account=None, tiku=ai, query_delay=0)
+
+        fake_session = mock.MagicMock()
+        fake_get_resp = SimpleNamespace(status_code=200, text='<html>work</html>')
+        fake_post_resp = SimpleNamespace(status_code=200, json=lambda: {'status': True, 'msg': 'ok'})
+        fake_session.get.return_value = fake_get_resp
+        fake_session.post.return_value = fake_post_resp
+
+        sample_questions = {
+            'questions': [
+                {
+                    'id': '1',
+                    'title': '第一题',
+                    'type': 'single',
+                    'options': 'A 光合作用\nB 呼吸作用',
+                    'answerField': {'answertype1': '0'},
+                },
+                {
+                    'id': '2',
+                    'title': '第二题',
+                    'type': 'single',
+                    'options': 'A 光合作用\nB 呼吸作用',
+                    'answerField': {'answertype2': '0'},
+                },
+            ]
+        }
+
+        course = {'courseId': 'c1', 'clazzId': 'cl1'}
+        job1 = {'jobid': 'work-1', 'enc': 'e1', 'name': '作业1'}
+        job2 = {'jobid': 'work-2', 'enc': 'e2', 'name': '作业2'}
+        job_info = {'knowledgeid': 'k1', 'ktoken': 'kt', 'cpi': 'cpi'}
+
+        with mock.patch('api.base.SessionManager.get_session', return_value=fake_session), \
+             mock.patch('api.base.decode_questions_info', return_value=sample_questions):
+            res1 = cx.study_work(course, job1, job_info)
+            res2 = cx.study_work(course, job2, job_info)
+
+        self.assertEqual(res1, StudyResult.SUCCESS)
+        self.assertEqual(res2, StudyResult.SUCCESS)
+        self.assertTrue(ai.should_skip_subsequent_works())
+        # 第一份作业拉取题目、查询 AI 并提交一次；第二份作业直接跳过，不再请求也不再查询 AI
+        self.assertEqual(fake_session.get.call_count, 1)
+        self.assertEqual(fake_session.post.call_count, 1)
+        self.assertEqual(ai.query_all.call_count, 1)
+        posted = fake_session.post.call_args.kwargs['data']
+        self.assertIn(posted['answer1'], ('A', 'B'))
+        self.assertEqual(posted['answer2'], 'B')
 
 
 if __name__ == '__main__':

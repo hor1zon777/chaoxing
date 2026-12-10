@@ -1031,6 +1031,12 @@ class Chaoxing:
         if self.tiku.DISABLE or not self.tiku:
             return StudyResult.SUCCESS
 
+        if hasattr(self.tiku, 'should_skip_subsequent_works') and self.tiku.should_skip_subsequent_works():
+            logger.warning(
+                f"由于此前 AI 大模型重试后仍未返回答案，跳过后续作业: {_job.get('name') or _job.get('jobid', '')}"
+            )
+            return StudyResult.SUCCESS
+
         _session = SessionManager.get_session()
         _url = "https://mooc1.chaoxing.com/mooc-ans/api/work"
 
@@ -1144,6 +1150,12 @@ class Chaoxing:
                 logger.debug(f"当前题目信息 -> {q}")
                 answer = ""
                 if not res:
+                    if _is_ai_tiku(self.tiku):
+                        if hasattr(self.tiku, 'mark_skip_subsequent_works'):
+                            self.tiku.mark_skip_subsequent_works()
+                        logger.warning(
+                            f"AI 未返回答案（重试后仍失败）: {q['title']}，使用随机答案，本作业结束后将跳过后续作业"
+                        )
                     # 随机答题
                     answer = random_answer(q["options"], q["type"])
                     q[f'answerSource{q["id"]}'] = "random"

@@ -148,6 +148,14 @@ pub async fn study_work(
         return Ok(StudyResult::Success);
     }
 
+    if tiku.should_skip_subsequent_works() {
+        tracing::warn!(
+            "由于此前 AI 大模型重试后仍未返回答案，跳过后续作业: {}",
+            job.name
+        );
+        return Ok(StudyResult::Skipped);
+    }
+
     // 获取题目页面 HTML —— 仅剥离一次前缀，避免 jobid 含内嵌 "work-" 子串被误删
     let work_id = job
         .jobid
@@ -284,13 +292,31 @@ pub async fn study_work(
                 }
             } else if q_type_str == "completion" || q_type_str == "shortanswer" {
                 // 填空/简答题 AI 失败：跳过该题，不写入提交表单
-                tracing::warn!(
-                    "AI 未返回填空/简答答案: {}，跳过该题（不保存不提交）",
-                    q.title
-                );
+                if tiku.is_ai_provider() {
+                    tiku.mark_skip_subsequent_works();
+                    tracing::warn!(
+                        "AI 未返回填空/简答答案（已重试 {} 次仍失败）: {}，跳过该题（不保存不提交），本作业结束后将跳过后续作业",
+                        tiku.ai_retry_times(),
+                        q.title
+                    );
+                } else {
+                    tracing::warn!(
+                        "题库未返回填空/简答答案: {}，跳过该题（不保存不提交）",
+                        q.title
+                    );
+                }
                 (String::new(), "skip")
             } else {
-                tracing::warn!("AI 未返回答案: {}，使用随机答案", q.title);
+                if tiku.is_ai_provider() {
+                    tiku.mark_skip_subsequent_works();
+                    tracing::warn!(
+                        "AI 未返回答案（已重试 {} 次仍失败）: {}，使用随机答案，本作业结束后将跳过后续作业",
+                        tiku.ai_retry_times(),
+                        q.title
+                    );
+                } else {
+                    tracing::warn!("题库未返回答案: {}，使用随机答案", q.title);
+                }
                 (random_answer(q_type_str, &q.options), "random")
             };
 
@@ -1510,5 +1536,64 @@ mod tests {
         assert!(!all_correct);
         assert!(feedback.is_empty());
         assert_eq!(unknown, 1);
+    }
+
+    #[tokio::test]
+    async fn test_study_work_skips_immediately_when_flag_is_set() {
+        use crate::models::job::JobType;
+
+        let config = crate::models::config::AppConfig {
+            tiku_provider: "AI".to_string(),
+            ai_endpoint: "http://127.0.0.1:9/v1".to_string(),
+            ai_key: "sk-test".to_string(),
+            ..Default::default()
+        };
+        let tiku = TikuManager::from_config(&config);
+        tiku.mark_skip_subsequent_works();
+
+        let client = HttpClient::new();
+        let job = Job {
+            job_type: JobType::Work,
+            jobid: "work-123".to_string(),
+            is_completed: false,
+            name: "章节检测2".to_string(),
+            otherinfo: String::new(),
+            mid: String::new(),
+            objectid: String::new(),
+            aid: String::new(),
+            jtoken: String::new(),
+            enc: String::new(),
+            play_time: 0,
+            rt: String::new(),
+            att_duration: String::new(),
+            att_duration_enc: String::new(),
+            video_face_capture_enc: String::new(),
+            property: HashMap::new(),
+            live_id: None,
+            stream_name: None,
+        };
+        let job_info = JobInfo {
+            knowledgeid: "k1".to_string(),
+            ktoken: "kt".to_string(),
+            cpi: "cpi".to_string(),
+            ..Default::default()
+        };
+
+        let result = study_work(
+            &client,
+            "c1",
+            "cl1",
+            "cpi",
+            &job,
+            &job_info,
+            &tiku,
+            WorkRetryConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result, StudyResult::Skipped);
+        assert!(result.is_success());
     }
 }

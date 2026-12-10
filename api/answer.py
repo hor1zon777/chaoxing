@@ -158,6 +158,18 @@ class Tiku(ABC):
         self._config_path = config_path or self.CONFIG_PATH
         self.true_list = []
         self.false_list = []
+        self._skip_subsequent_works = False
+        self._skip_works_lock = threading.Lock()
+
+    def mark_skip_subsequent_works(self) -> None:
+        """标记本次运行后续所有作业任务均跳过（AI 重试全部失败后触发）."""
+        with self._skip_works_lock:
+            self._skip_subsequent_works = True
+
+    def should_skip_subsequent_works(self) -> bool:
+        """是否已触发跳过后续作业任务的熔断标记."""
+        with self._skip_works_lock:
+            return self._skip_subsequent_works
 
     @property
     def name(self):
@@ -1259,6 +1271,13 @@ class TikuAdapter(Tiku):
         self.api = self._conf['url']
 
 
+def _parse_non_negative_int(raw, default: int) -> int:
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
 def message_answer_text(message) -> str:
     """
     取出模型的回答正文.
@@ -1281,6 +1300,7 @@ class AI(Tiku):
         self.last_request_time = None
         self._lock = threading.Lock()
         self.work_feedback = None  # 章节检测错误反馈（重做时参考）
+        self.retry_times = 3  # 未返回答案时的重试次数（不含首次请求）
 
     def set_work_feedback(self, feedback) -> None:
         """
@@ -1374,62 +1394,73 @@ class AI(Tiku):
             )
             return messages
 
-        # 判断题目类型
-        self._wait_for_interval()
-        self.last_request_time = time.time()
+        # 根据题目类型构造提示词
         if q_info['type'] == "single":
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model=self.model,
-                messages=_make_messages(
-                    "本题为单选题，你只能选择一个选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
-                    f"题目：{q_info['title']}\n选项：{options}"
-                )
-            ))
-        elif q_info['type'] == 'multiple':
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model=self.model,
-                messages=_make_messages(
-                    "本题为多选题，你必须选择两个或以上选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案1\",\n\"答案2\",\n\"答案3\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
-                    f"题目：{q_info['title']}\n选项：{options}"
-                )
-            ))
-        elif q_info['type'] == 'completion':
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model=self.model,
-                messages=_make_messages(
-                    "本题为填空题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
-                    f"题目：{q_info['title']}"
-                )
-            ))
-        elif q_info['type'] == 'judgement':
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model=self.model,
-                messages=_make_messages(
-                    "本题为判断题，你只能回答正确或者错误，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"正确\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
-                    f"题目：{q_info['title']}"
-                )
-            ))
-        else:
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model=self.model,
-                messages=_make_messages(
-                    "本题为简答题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"这是我的答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
-                    f"题目：{q_info['title']}"
-                )
-            ))
-
-        answer_text = ''
-        try:
-            answer_text = message_answer_text(completion.choices[0].message)
-            response = json.loads(remove_md_json_wrapper(answer_text))
-            sep = "\n"
-            return sep.join(response['Answer']).strip()
-        except Exception as e:
-            # 只记长度不记原文: 模型输出里可能带有题干与个人信息, 长度足以区分空响应和格式不符
-            logger.error(
-                f"无法解析大模型输出内容: {type(e).__name__}: {e}; 待解析文本长度 {len(answer_text)} 字符"
+            messages = _make_messages(
+                "本题为单选题，你只能选择一个选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
+                f"题目：{q_info['title']}\n选项：{options}"
             )
-            return None
+        elif q_info['type'] == 'multiple':
+            messages = _make_messages(
+                "本题为多选题，你必须选择两个或以上选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案1\",\n\"答案2\",\n\"答案3\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
+                f"题目：{q_info['title']}\n选项：{options}"
+            )
+        elif q_info['type'] == 'completion':
+            messages = _make_messages(
+                "本题为填空题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
+                f"题目：{q_info['title']}"
+            )
+        elif q_info['type'] == 'judgement':
+            messages = _make_messages(
+                "本题为判断题，你只能回答正确或者错误，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"正确\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
+                f"题目：{q_info['title']}"
+            )
+        else:
+            messages = _make_messages(
+                "本题为简答题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"这是我的答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
+                f"题目：{q_info['title']}"
+            )
+
+        retry_times = max(0, int(getattr(self, 'retry_times', 3)))
+        q_type = q_info.get('type', '')
+        for attempt in range(retry_times + 1):
+            if attempt > 0:
+                logger.warning(
+                    f"{self.name}未返回有效答案，正在进行第 {attempt}/{retry_times} 次重试: {q_info.get('title', '')}"
+                )
+
+            self._wait_for_interval()
+            self.last_request_time = time.time()
+            try:
+                completion = client.chat.completions.create(**self._completion_kwargs(
+                    model=self.model,
+                    messages=messages,
+                ))
+            except Exception as e:
+                logger.error(f"{self.name}查询异常: {e}")
+                continue
+
+            answer_text = ''
+            try:
+                answer_text = message_answer_text(completion.choices[0].message)
+                response = json.loads(remove_md_json_wrapper(answer_text))
+                sep = "\n"
+                parsed = sep.join(response['Answer']).strip()
+            except Exception as e:
+                # 只记长度不记原文: 模型输出里可能带有题干与个人信息, 长度足以区分空响应和格式不符
+                logger.error(
+                    f"无法解析大模型输出内容: {type(e).__name__}: {e}; 待解析文本长度 {len(answer_text)} 字符"
+                )
+                continue
+
+            if not parsed:
+                continue
+            if q_type and not check_answer(parsed, q_type, self):
+                logger.warning(f"{self.name}返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}")
+                continue
+            return parsed
+
+        return None
 
     def _init_tiku(self):
         self.endpoint = self._conf['endpoint']
@@ -1437,6 +1468,7 @@ class AI(Tiku):
         self.model = self._conf['model']
         self.http_proxy = self._conf['http_proxy']
         self.min_interval_seconds = int(self._conf['min_interval_seconds'])
+        self.retry_times = _parse_non_negative_int(self._conf.get('ai_retry_times', 3), 3)
 
     def check_llm_connection(self) -> bool:
         """
@@ -1491,6 +1523,7 @@ class SiliconFlow(Tiku):
         self.name = '硅基流动大模型'
         self.last_request_time = None
         self._lock = threading.Lock()
+        self.retry_times = 3
 
     def _wait_for_interval(self):
         if self.last_request_time:
@@ -1550,29 +1583,47 @@ class SiliconFlow(Tiku):
             "response_format": {"type": "text"}
         }
 
-        self._wait_for_interval()
+        retry_times = max(0, int(getattr(self, 'retry_times', 3)))
+        q_type = q_info.get('type', '')
+        for attempt in range(retry_times + 1):
+            if attempt > 0:
+                logger.warning(
+                    f"{self.name}未返回有效答案，正在进行第 {attempt}/{retry_times} 次重试: {q_info.get('title', '')}"
+                )
 
-        try:
-            response = requests.post(
-                self.api_endpoint,
-                headers=headers,
-                json=payload,
-                timeout=30
-            )
-            self.last_request_time = time.time()
+            self._wait_for_interval()
 
-            if response.status_code == 200:
-                result = response.json()
-                content = result['choices'][0]['message']['content']
-                parsed = json.loads(remove_md_json_wrapper(content))
-                return "\n".join(parsed['Answer']).strip()
-            else:
-                logger.error(f"API请求失败：{response.status_code} {response.text}")
-                return None
+            try:
+                response = requests.post(
+                    self.api_endpoint,
+                    headers=headers,
+                    json=payload,
+                    timeout=30
+                )
+                self.last_request_time = time.time()
 
-        except Exception as e:
-            logger.error(f"硅基流动API异常：{e}")
-            return None
+                if response.status_code == 200:
+                    result = response.json()
+                    msg = result['choices'][0]['message']
+                    content = msg.get('content') or ''
+                    if not content.strip():
+                        content = msg.get('reasoning_content') or ''
+                    parsed = json.loads(remove_md_json_wrapper(content))
+                    answer = "\n".join(parsed['Answer']).strip()
+                    if not answer:
+                        continue
+                    if q_type and not check_answer(answer, q_type, self):
+                        logger.warning(
+                            f"{self.name}返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}"
+                        )
+                        continue
+                    return answer
+                else:
+                    logger.error(f"API请求失败：{response.status_code} {response.text}")
+            except Exception as e:
+                logger.error(f"硅基流动API异常：{e}")
+
+        return None
 
     def _init_tiku(self):
         # 从配置文件读取参数
@@ -1582,6 +1633,7 @@ class SiliconFlow(Tiku):
         self.model_name = self._conf.get('siliconflow_model', 'deepseek-ai/DeepSeek-V3')
 
         self.min_interval = int(self._conf.get('min_interval_seconds', 3))
+        self.retry_times = _parse_non_negative_int(self._conf.get('ai_retry_times', 3), 3)
 
     def check_llm_connection(self) -> bool:
         """
