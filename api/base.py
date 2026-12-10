@@ -894,6 +894,10 @@ class Chaoxing:
 
         logger.info(f"开始任务: {_job['name']}, 总时长: {duration}s, 已进行: {play_time}s")
 
+        if "-ds_0" in str(_job.get("otherinfo", "")) and _speed > 1.0:
+            logger.info("检测到视频启用了禁止倍速标记 (ds_0)，自动降速为 1.0x 以匹配平台真实观看时长校验")
+            _speed = 1.0
+
         forbidden_retry = 0
         max_forbidden_retry = 2
 
@@ -974,37 +978,54 @@ class Chaoxing:
         logger.info("任务完成: {}", _job['name'])
         return StudyResult.SUCCESS
 
-    def study_document(self, _course, _job) -> StudyResult:
+    def study_document(self, _course, _job, _job_info=None) -> StudyResult:
         """
-        Study a document in Chaoxing platform.
-
-        This method makes a GET request to fetch document information for a given course and job.
-
-        Args:
-            _course (dict): Dictionary containing course information with keys:
-                - courseId: ID of the course
-                - clazzId: ID of the class
-            _job (dict): Dictionary containing job information with keys:
-                - jobid: ID of the job
-                - otherinfo: String containing node information
-                - jtoken: Authentication token for the job
-
-        Returns:
-            requests.Response: Response object from the GET request
-
-        Note:
-            This method requires the following helper functions:
-            - init_session(): To initialize a new session
-            - get_timestamp(): To get current timestamp
-            - re module for regular expression matching
+        Study a document in Chaoxing platform (aligned with documentJob.js finishJob).
         """
         _session = SessionManager.get_session()
-        _url = f"https://mooc1.chaoxing.com/ananas/job/document?jobid={_job['jobid']}&knowledgeid={re.findall(r'nodeId_(.*?)-', _job['otherinfo'])[0]}&courseid={_course['courseId']}&clazzid={_course['clazzId']}&jtoken={_job['jtoken']}&_dc={get_timestamp()}"
-        _resp = _session.get(_url)
-        if _resp.status_code != 200:
-            return StudyResult.ERROR
+        knowledge_id = ""
+        if _job_info and _job_info.get("knowledgeid"):
+            knowledge_id = str(_job_info["knowledgeid"])
         else:
+            m = re.search(r"nodeId_([^&-]+)", str(_job.get("otherinfo", "")))
+            if m:
+                knowledge_id = m.group(1)
+
+        params = {
+            "jobid": _job.get("jobid", ""),
+            "knowledgeid": knowledge_id,
+            "courseid": _course["courseId"],
+            "clazzid": _course["clazzId"],
+            "jtoken": _job.get("jtoken", ""),
+            "checkMicroTopic": "true",
+            "microTopicId": str(_job.get("microTopicId", "")),
+            "courseEngineInfo": "false",
+            "_dc": get_timestamp(),
+        }
+        headers = {"Referer": "https://mooc1.chaoxing.com/ananas/modules/pdf/index.html"}
+        _resp = _session.get(
+            "https://mooc1.chaoxing.com/mooc-ans/job/document",
+            params=params,
+            headers=headers,
+        )
+        if _resp.status_code == 404:
+            _resp = _session.get(
+                "https://mooc1.chaoxing.com/ananas/job/document",
+                params=params,
+                headers=headers,
+            )
+        if _resp.status_code != 200:
+            logger.error(f"文档任务学习失败 -> [{_resp.status_code}]{_resp.text[:200]}")
+            return StudyResult.ERROR
+        try:
+            _resp_json = _resp.json()
+        except ValueError:
+            logger.error(f"文档任务响应解析失败 -> {_resp.text[:200]}")
+            return StudyResult.ERROR
+        if _resp_json.get("status"):
             return StudyResult.SUCCESS
+        logger.error(f"文档任务平台未确认完成 -> {_resp_json.get('msg', _resp_json)}")
+        return StudyResult.ERROR
 
     def study_work(self, _course, _job, _job_info) -> StudyResult:
         if self.tiku.DISABLE or not self.tiku:
@@ -1496,14 +1517,17 @@ class Chaoxing:
                 "courseid": _course["courseId"],
                 "clazzid": _course["clazzId"],
             },
+            headers={"Referer": "https://mooc1.chaoxing.com/ananas/modules/read/index.html"},
         )
         if _resp.status_code != 200:
             logger.error(f"阅读任务学习失败 -> [{_resp.status_code}]{_resp.text}")
             return StudyResult.ERROR
-        else:
-            _resp_json = _resp.json()
-            logger.info(f"阅读任务学习 -> {_resp_json['msg']}")
+        _resp_json = _resp.json()
+        if _resp_json.get("status"):
+            logger.info(f"阅读任务学习 -> {_resp_json.get('msg', '')}")
             return StudyResult.SUCCESS
+        logger.error(f"阅读任务平台未确认完成 -> {_resp_json.get('msg', _resp_json)}")
+        return StudyResult.ERROR
 
     def _send_monitor_heartbeat(self, course, point):
         """
@@ -1563,6 +1587,7 @@ class Chaoxing:
             logger.error(f"空页面任务失败 -> [{_resp.status_code}]{point['title']}")
             return StudyResult.ERROR
         else:
+            self._extract_and_send_setlog(_session, _resp.text)
             logger.info(f"空页面任务完成 -> {point['title']}")
             return StudyResult.SUCCESS
 

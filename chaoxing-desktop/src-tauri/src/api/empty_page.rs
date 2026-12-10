@@ -82,6 +82,9 @@ pub async fn study_emptypage(
         .await?;
 
     if resp.status() == 200 {
+        if let Ok(html) = resp.text().await {
+            extract_and_send_setlog(client, &html).await;
+        }
         tracing::info!("空页面任务完成: chapter_id={}", chapter_id);
         Ok(StudyResult::Success)
     } else {

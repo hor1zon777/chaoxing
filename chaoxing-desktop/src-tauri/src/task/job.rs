@@ -93,7 +93,7 @@ pub async fn process_job(
         }
         JobType::Document => {
             tracing::info!("识别到文档任务: {}", job.name);
-            document::study_document(client, course_id, clazz_id, job).await
+            document::study_document(client, course_id, clazz_id, job, job_info).await
         }
         JobType::Read => {
             tracing::info!("识别到阅读任务: {}", job.name);

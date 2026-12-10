@@ -8,6 +8,9 @@ class LiveProcessor:
     @staticmethod
     def run_live(live: Live, speed: float = 1.0):
         """循环提交直播时长，直到达到总时长"""
+        # 先建立直播与课程任务点关联
+        live.set_course_relation()
+
         # 获取直播状态（包含总时长）
         live_status = live.get_status()
         if not live_status:
@@ -26,22 +29,31 @@ class LiveProcessor:
 
         # 根据播放速度调整所需时间
         adjusted_duration = duration / speed
-        total_minutes = (int(adjusted_duration) + 59) // 60  # 转换为分钟（向上取整）
+        total_minutes = max(1, (int(adjusted_duration) + 59) // 60)  # 转换为分钟（向上取整）
         logger.info(f"开始刷取直播'{live.name}'，总时长{total_minutes}分钟（已根据倍速调整）")
 
+        success_count = 0
         # 循环提交时长（每59秒一次，模拟持续观看）
         for i in range(total_minutes):
             logger.info(f"直播'{live.name}'已观看{i + 1}/{total_minutes}分钟")
-            success = live.do_finish()  # 提交当前时长
+            is_start = (i == 0)
+            success = live.do_finish(is_start=is_start)  # 提交当前时长
             if not success:
                 logger.warning(f"第{i + 1}分钟时长提交失败，将重试")
                 # 失败重试一次
                 time.sleep(5)
-                live.do_finish()
+                success = live.do_finish(is_start=is_start)
+            if success:
+                success_count += 1
 
             # 根据倍速调整间隔时间
-            sleep_time = 59 / speed
-            time.sleep(sleep_time)
+            if i + 1 < total_minutes:
+                sleep_time = 59 / speed
+                time.sleep(sleep_time)
 
-        logger.success(f"直播'{live.name}'时长刷取完成")
+        if success_count == 0:
+            logger.error(f"直播'{live.name}'全部时长提交失败")
+            return False
+
+        logger.success(f"直播'{live.name}'时长刷取完成（成功 {success_count}/{total_minutes} 次）")
         return True

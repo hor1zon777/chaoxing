@@ -36,6 +36,9 @@ pub async fn run_live(
         .or_else(|| job.property.get("name").and_then(|v| v.as_str()))
         .unwrap_or("未知直播");
 
+    // 先建立直播与课程任务点的关联（对齐官网 modules/live/index.html setLiveANDCourseRelation）
+    let _ = live::set_live_course_relation(client, job, course_id, knowledge_id).await;
+
     // 获取直播状态
     let status =
         live::get_live_status(client, job, course_id, clazz_id, knowledge_id, &user_id).await?;
@@ -58,6 +61,8 @@ pub async fn run_live(
         live_name,
         total_minutes
     );
+
+    let mut success_count: u64 = 0;
 
     // 循环提交（每分钟一次）
     for i in 0..total_minutes {
@@ -92,14 +97,15 @@ pub async fn run_live(
             });
         }
 
-        // 第一次提交：失败不立即抛错，先等待 5s 重试一次再放弃
-        let first = live::submit_live_time(client, job, course_id, &user_id).await;
+        // 首次上报使用 isStart=1，后续心跳使用 isStart=0
+        let is_start = i == 0;
+        let first = live::submit_live_time(client, job, course_id, &user_id, is_start).await;
         let success = match first {
             Ok(true) => true,
             Ok(false) => {
                 tracing::warn!("第 {} 分钟时长提交失败，5s 后重试", i + 1);
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                match live::submit_live_time(client, job, course_id, &user_id).await {
+                match live::submit_live_time(client, job, course_id, &user_id, is_start).await {
                     Ok(ok) => {
                         if !ok {
                             tracing::warn!("第 {} 分钟时长重试仍失败", i + 1);
@@ -115,7 +121,7 @@ pub async fn run_live(
             Err(e) => {
                 tracing::warn!("第 {} 分钟时长提交异常: {}，5s 后重试", i + 1, e);
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                match live::submit_live_time(client, job, course_id, &user_id).await {
+                match live::submit_live_time(client, job, course_id, &user_id, is_start).await {
                     Ok(ok) => {
                         if !ok {
                             tracing::warn!("第 {} 分钟时长重试仍失败", i + 1);
@@ -129,15 +135,42 @@ pub async fn run_live(
                 }
             }
         };
-        if !success {
+        if success {
+            success_count += 1;
+        } else {
             tracing::warn!("直播 '{}' 第 {} 分钟时长未能成功提交", live_name, i + 1);
         }
 
-        // 根据倍速调整间隔 (59 / speed 秒)
-        let sleep_time = 59.0 / speed.max(0.1);
-        tokio::time::sleep(Duration::from_secs_f64(sleep_time)).await;
+        // 可中断休眠（每秒响应暂停与取消），避免最后一次或中途取消卡住 59s
+        if i + 1 < total_minutes {
+            let sleep_secs = (59.0 / speed.max(0.1)).round().max(1.0) as u64;
+            for _ in 0..sleep_secs {
+                if !is_running.load(Ordering::SeqCst) {
+                    tracing::info!("直播任务已取消: {}", live_name);
+                    return Ok(StudyResult::Cancelled);
+                }
+                while is_paused.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if !is_running.load(Ordering::SeqCst) {
+                        tracing::info!("直播任务已取消: {}", live_name);
+                        return Ok(StudyResult::Cancelled);
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
     }
 
-    tracing::info!("直播 '{}' 时长刷取完成", live_name);
+    if success_count == 0 {
+        tracing::error!("直播 '{}' 全部时长上报均失败，标记任务失败", live_name);
+        return Ok(StudyResult::Error);
+    }
+
+    tracing::info!(
+        "直播 '{}' 时长刷取完成（成功上报 {}/{} 次）",
+        live_name,
+        success_count,
+        total_minutes
+    );
     Ok(StudyResult::Success)
 }

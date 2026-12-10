@@ -41,6 +41,21 @@ const ISDRAG_PLAYING: u8 = 0;
 const ISDRAG_PLAY: u8 = 3;
 const ISDRAG_ENDED: u8 = 4;
 
+/// 计算实际生效倍速：当视频带有 `-ds_0`（禁止倍速）标记时自动降为 1.0x，
+/// 避免进度条提前到达 100% 后仍因平台真实时长校验而长时间等待或触发防跳限制
+fn resolve_effective_speed(speed: f64, otherinfo: &str) -> f64 {
+    let base = if speed.is_finite() && speed > 0.0 {
+        speed
+    } else {
+        1.0
+    };
+    if otherinfo.contains("-ds_0") && base > 1.0 {
+        1.0
+    } else {
+        base
+    }
+}
+
 /// 计算视频上报时的 isdrag 值（对齐官方 videojs-ext.min.js）
 fn resolve_isdrag(playing_time: u64, duration: u64, is_initial_start: bool) -> u8 {
     if duration > 0 && playing_time >= duration {
@@ -292,9 +307,10 @@ pub async fn study_video(
         play_time
     );
 
+    let effective_speed = resolve_effective_speed(speed, &job.otherinfo);
     if job.otherinfo.contains("-ds_0") && speed > 1.0 {
         tracing::info!(
-            "提示: {} 启用了禁止倍速标记 (ds_0)，若平台开启真实观看时长校验，进度到达 100% 后需等待平台确认完成",
+            "检测到 {} 启用了禁止倍速标记 (ds_0)，自动降速为 1.0x 以匹配平台真实观看时长校验",
             job.name
         );
     }
@@ -615,7 +631,7 @@ pub async fn study_video(
         }
 
         let now = tokio::time::Instant::now();
-        let dt = now.duration_since(last_iter).as_secs_f64() * speed;
+        let dt = now.duration_since(last_iter).as_secs_f64() * effective_speed;
         last_iter = now;
         play_time_f = (play_time_f + dt).min(duration as f64);
         play_time = play_time_f as u64;
@@ -644,5 +660,18 @@ mod tests {
         assert_eq!(resolve_isdrag(60, 1794, false), ISDRAG_PLAYING);
         assert_eq!(resolve_isdrag(1794, 1794, false), ISDRAG_ENDED);
         assert_eq!(resolve_isdrag(1794, 1794, true), ISDRAG_ENDED);
+    }
+
+    #[test]
+    fn test_resolve_effective_speed_respects_ds_0() {
+        assert_eq!(
+            resolve_effective_speed(2.0, "nodeId_1-cpi_2-rt_d-ds_0-ff_1"),
+            1.0
+        );
+        assert_eq!(
+            resolve_effective_speed(2.0, "nodeId_1-cpi_2-rt_d-ds_1-ff_0"),
+            2.0
+        );
+        assert_eq!(resolve_effective_speed(1.5, "nodeId_1-cpi_2-rt_d"), 1.5);
     }
 }

@@ -264,9 +264,9 @@ fn process_live_task(card: &Value, other_info: &str, is_completed: bool) -> Opti
         is_completed,
         name,
         otherinfo: other_info.to_string(),
-        mid: json_str(card, "mid"),
+        mid: json_str_or_number(card, "mid"),
         objectid: json_str(card, "objectId"),
-        aid: json_str(card, "aid"),
+        aid: json_str_or_number(card, "aid"),
         jtoken: String::new(),
         enc: String::new(),
         play_time: 0,
@@ -275,11 +275,14 @@ fn process_live_task(card: &Value, other_info: &str, is_completed: bool) -> Opti
         att_duration_enc: String::new(),
         video_face_capture_enc: String::new(),
         property: prop_map,
-        live_id: property.get("liveId").and_then(|v| v.as_str()).map(String::from),
-        stream_name: property
-            .get("streamName")
-            .and_then(|v| v.as_str())
-            .map(String::from),
+        live_id: {
+            let id = json_str_or_number(&property, "liveId");
+            if id.is_empty() { None } else { Some(id) }
+        },
+        stream_name: {
+            let s = json_str_or_number(&property, "streamName");
+            if s.is_empty() { None } else { Some(s) }
+        },
     })
 }
 
@@ -318,16 +321,26 @@ fn process_video_task(card: &Value, other_info: &str, is_completed: bool) -> Opt
 /// 处理文档类型任务
 fn process_document_task(card: &Value, other_info: &str, is_completed: bool) -> Job {
     let property = card.get("property").cloned().unwrap_or(Value::Null);
+    let mut prop_map = HashMap::new();
+    let micro_topic_id = json_str_or_number(card, "microTopicId");
+    if !micro_topic_id.is_empty() {
+        prop_map.insert("microTopicId".to_string(), Value::String(micro_topic_id));
+    }
+    let name = if !json_str(&property, "name").is_empty() {
+        json_str(&property, "name")
+    } else {
+        json_str(&property, "title")
+    };
 
     Job {
         job_type: JobType::Document,
         jobid: json_str_or_number(card, "jobid"),
         is_completed,
-        name: String::new(),
+        name,
         otherinfo: other_info.to_string(),
-        mid: json_str(card, "mid"),
+        mid: json_str_or_number(card, "mid"),
         objectid: json_str(&property, "objectid"),
-        aid: json_str(card, "aid"),
+        aid: json_str_or_number(card, "aid"),
         jtoken: json_str(card, "jtoken"),
         enc: json_str(card, "enc"),
         play_time: 0,
@@ -335,7 +348,7 @@ fn process_document_task(card: &Value, other_info: &str, is_completed: bool) -> 
         att_duration: String::new(),
         att_duration_enc: String::new(),
         video_face_capture_enc: String::new(),
-        property: HashMap::new(),
+        property: prop_map,
         live_id: None,
         stream_name: None,
     }
