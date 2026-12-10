@@ -1,6 +1,6 @@
 [package]
 name = "chaoxing-desktop"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "超星学习通桌面助手"
 license = "GPL-3.0"
