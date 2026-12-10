@@ -380,6 +380,20 @@ def normalize_answer_text(ans) -> str:
     return s
 
 
+def _is_ai_tiku(tiku) -> bool:
+    """判断当前题库是否为 AI 大模型（含多题库回退中的 AI / SiliconFlow）."""
+    if not tiku:
+        return False
+    if tiku.__class__.__name__ in ("AI", "SiliconFlow"):
+        return True
+    if tiku.__class__.__name__ == "TikuFallback":
+        return any(
+            p.__class__.__name__ in ("AI", "SiliconFlow")
+            for p in getattr(tiku, "providers", [])
+        )
+    return False
+
+
 class Chaoxing:
     def __init__(self, account: Account = None, tiku: Tiku = None, **kwargs):
         self.account = account
@@ -1043,9 +1057,12 @@ class Chaoxing:
                 f"无效响应 (Code: {getattr(_resp, 'status_code', 'Unknown')}), 重试中...")
             raise RuntimeError(f"请求返回无效数据 (Code: {_resp.status_code})")
 
+        # 题库为 AI 大模型时，提交后不做答案对比与重做尝试
+        skip_check_and_redo = _is_ai_tiku(self.tiku)
+
         # 章节检测最大重做次数（答错后收集错误反馈并重新提交，直到全对）
-        # work_redo_enabled=false 时为单轮模式: 提交+检查+报告成绩, 不自动重做(适用于只允许作答一次的课程)
-        if bool(self.kwargs.get("work_redo_enabled", False)):
+        # work_redo_enabled=false 或使用 AI 大模型题库时为单轮模式，不自动重做
+        if not skip_check_and_redo and bool(self.kwargs.get("work_redo_enabled", False)):
             try:
                 max_retries = max(1, int(self.kwargs.get("work_max_retries", 3)))
             except (TypeError, ValueError):
@@ -1234,8 +1251,8 @@ class Chaoxing:
                 logger.error(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题失败 -> {res.text}')
                 return StudyResult.ERROR
 
-            # 5. 若只是保存未提交，无法判断成绩，保持原有行为
-            if questions["pyFlag"] == "1":
+            # 5. 若只是保存未提交，或当前为 AI 大模型题库，直接返回成功，不做答案对比与重做尝试
+            if questions["pyFlag"] == "1" or skip_check_and_redo:
                 return StudyResult.SUCCESS
 
             # 6. 提交后检查成绩：若未全部正确，则收集错误反馈并重新作答提交

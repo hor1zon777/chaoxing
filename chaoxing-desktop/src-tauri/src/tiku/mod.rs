@@ -134,6 +134,15 @@ impl TikuProvider {
         }
     }
 
+    /// 是否为 AI 大模型题库（含多题库回退中的 AI / SiliconFlow）
+    pub fn is_ai_provider(&self) -> bool {
+        match self {
+            Self::Ai(_) | Self::SiliconFlow(_) => true,
+            Self::Fallback(providers) => providers.iter().any(|p| p.is_ai_provider()),
+            _ => false,
+        }
+    }
+
     /// 初始化（LIKE 知识库需要获取余额）
     pub async fn init(&self) {
         match self {
@@ -428,6 +437,11 @@ impl TikuManager {
         self.provider.check_connection().await
     }
 
+    /// 当前题库是否为 AI 大模型题库
+    pub fn is_ai_provider(&self) -> bool {
+        self.provider.is_ai_provider()
+    }
+
     /// 初始化（LIKE 知识库需要获取余额）
     pub async fn init(&self) {
         self.provider.init().await;
@@ -453,6 +467,41 @@ mod tests {
         assert_eq!(preprocess_title("1以下哪个是正确的"), "以下哪个是正确的");
         assert_eq!(preprocess_title("23题目内容"), "题目内容");
         assert_eq!(preprocess_title("100多选题"), "多选题");
+    }
+
+    #[test]
+    fn test_is_ai_provider_detection() {
+        let ai_cfg = AppConfig {
+            tiku_provider: "AI".to_string(),
+            ai_endpoint: "https://example.com/v1".to_string(),
+            ai_key: "sk-test".to_string(),
+            ..Default::default()
+        };
+        assert!(TikuManager::from_config(&ai_cfg).is_ai_provider());
+
+        let sf_cfg = AppConfig {
+            tiku_provider: "SiliconFlow".to_string(),
+            siliconflow_key: "sk-sf".to_string(),
+            ..Default::default()
+        };
+        assert!(TikuManager::from_config(&sf_cfg).is_ai_provider());
+
+        let fallback_cfg = AppConfig {
+            tiku_provider: "TikuYanxi,AI".to_string(),
+            tiku_tokens: "tok".to_string(),
+            ai_endpoint: "https://example.com/v1".to_string(),
+            ai_key: "sk-test".to_string(),
+            ..Default::default()
+        };
+        assert!(TikuManager::from_config(&fallback_cfg).is_ai_provider());
+
+        let yanxi_cfg = AppConfig {
+            tiku_provider: "TikuYanxi".to_string(),
+            tiku_tokens: "tok".to_string(),
+            ..Default::default()
+        };
+        assert!(!TikuManager::from_config(&yanxi_cfg).is_ai_provider());
+        assert!(!TikuManager::from_config(&AppConfig::default()).is_ai_provider());
     }
 
     #[test]

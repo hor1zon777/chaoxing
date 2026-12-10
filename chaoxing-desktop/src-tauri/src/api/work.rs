@@ -155,8 +155,11 @@ pub async fn study_work(
         .unwrap_or(&job.jobid)
         .to_string();
 
-    // work_redo_enabled=false 时为单轮模式: 提交+检查+报告成绩, 不自动重做(适用于只允许作答一次的课程)
-    let max_retries = if retry_cfg.redo_enabled {
+    // 题库为 AI 大模型时，提交后不做答案对比也不执行重做尝试
+    let skip_check_and_redo = tiku.is_ai_provider();
+
+    // work_redo_enabled=false 或使用 AI 大模型题库时为单轮模式，不自动重做
+    let max_retries = if !skip_check_and_redo && retry_cfg.redo_enabled {
         retry_cfg.max_retries.max(1)
     } else {
         0
@@ -205,14 +208,23 @@ pub async fn study_work(
             return Ok(StudyResult::Success);
         }
 
-        tracing::info!(
-            "章节检测开始: {} (共 {} 道题目，题库: {}，第 {}/{} 轮)",
-            job.name,
-            total_questions,
-            tiku.provider.name(),
-            attempt + 1,
-            max_retries + 1
-        );
+        if skip_check_and_redo {
+            tracing::info!(
+                "章节检测开始: {} (共 {} 道题目，题库: {})",
+                job.name,
+                total_questions,
+                tiku.provider.name()
+            );
+        } else {
+            tracing::info!(
+                "章节检测开始: {} (共 {} 道题目，题库: {}，第 {}/{} 轮)",
+                job.name,
+                total_questions,
+                tiku.provider.name(),
+                attempt + 1,
+                max_retries + 1
+            );
+        }
 
         // 搜题并匹配答案（重做轮携带错题反馈并跳过缓存）
         let mut found_answers = 0u32;
@@ -336,8 +348,8 @@ pub async fn study_work(
             return Ok(submit_result);
         }
 
-        // 若只是保存未提交，无法判断成绩，直接返回成功
-        if py_flag == "1" {
+        // 若只是保存未提交，或当前为 AI 大模型题库，直接结束，不做答案对比与重做尝试
+        if py_flag == "1" || skip_check_and_redo {
             return Ok(StudyResult::Success);
         }
 
