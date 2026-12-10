@@ -80,18 +80,7 @@ pub async fn process_chapter(
         return ChapterResult::NotOpen;
     }
 
-    let selected_job_ids = point_selection
-        .map(|selection| selection.selected_job_ids.as_slice())
-        .unwrap_or(&[]);
-    let filtered_jobs: Vec<Job> = if selected_job_ids.is_empty() {
-        jobs.into_iter().filter(|job| !job.is_completed).collect()
-    } else {
-        jobs.into_iter()
-            .filter(|job| {
-                !job.is_completed && selected_job_ids.iter().any(|job_id| job_id == &job.jobid)
-            })
-            .collect::<Vec<_>>()
-    };
+    let filtered_jobs = filter_chapter_jobs(jobs, point_selection);
 
     if filtered_jobs.is_empty() {
         let _ = empty_page::study_emptypage(client, course_id, clazz_id, &point.id, cpi).await;
@@ -333,6 +322,39 @@ async fn run_jobs_parallel(
     }
 }
 
+/// 根据章节选择范围过滤未完成任务点
+///
+/// - `selected_job_ids` 非空：仅执行显式选中的任务点
+/// - `selected_job_ids` 为空（例如原为待解锁章节，前置完成后刚解锁）：
+///   执行全部未完成任务；若指定了 `selected_job_types` 则按类型过滤
+fn filter_chapter_jobs(
+    jobs: Vec<Job>,
+    point_selection: Option<&CoursePointSelection>,
+) -> Vec<Job> {
+    let selected_job_ids = point_selection
+        .map(|selection| selection.selected_job_ids.as_slice())
+        .unwrap_or(&[]);
+    let selected_job_types = point_selection
+        .map(|selection| selection.selected_job_types.as_slice())
+        .unwrap_or(&[]);
+
+    if selected_job_ids.is_empty() {
+        jobs.into_iter()
+            .filter(|job| {
+                !job.is_completed
+                    && (selected_job_types.is_empty()
+                        || selected_job_types.contains(&job.job_type))
+            })
+            .collect()
+    } else {
+        jobs.into_iter()
+            .filter(|job| {
+                !job.is_completed && selected_job_ids.iter().any(|job_id| job_id == &job.jobid)
+            })
+            .collect()
+    }
+}
+
 /// 将一次任务调用结果归类
 fn classify_outcome(result: &Result<StudyResult, AppError>) -> JobOutcome {
     match result {
@@ -430,5 +452,57 @@ mod tests {
         .await;
 
         assert_eq!(result, ChapterResult::Success);
+    }
+
+    #[test]
+    fn test_filter_chapter_jobs_for_unlocked_locked_chapter() {
+        use crate::models::job::JobType;
+        use std::collections::HashMap;
+
+        let make_job = |id: &str, job_type: JobType, completed: bool| Job {
+            job_type,
+            jobid: id.to_string(),
+            is_completed: completed,
+            name: id.to_string(),
+            otherinfo: String::new(),
+            mid: String::new(),
+            objectid: String::new(),
+            aid: String::new(),
+            jtoken: String::new(),
+            enc: String::new(),
+            play_time: 0,
+            rt: String::new(),
+            att_duration: String::new(),
+            att_duration_enc: String::new(),
+            video_face_capture_enc: String::new(),
+            property: HashMap::new(),
+            live_id: None,
+            stream_name: None,
+        };
+
+        let jobs = vec![
+            make_job("v1", JobType::Video, false),
+            make_job("w1", JobType::Work, false),
+            make_job("v2", JobType::Video, true),
+        ];
+
+        // 待解锁章节（selected_job_ids 为空，未限类型）-> 执行全部未完成任务
+        let sel_all = CoursePointSelection {
+            point_id: "p2".to_string(),
+            selected_job_ids: vec![],
+            selected_job_types: vec![],
+        };
+        let res_all = filter_chapter_jobs(jobs.clone(), Some(&sel_all));
+        assert_eq!(res_all.len(), 2);
+
+        // 待解锁章节（仅视频）-> 解锁后仅执行未完成视频
+        let sel_video = CoursePointSelection {
+            point_id: "p2".to_string(),
+            selected_job_ids: vec![],
+            selected_job_types: vec![JobType::Video],
+        };
+        let res_video = filter_chapter_jobs(jobs, Some(&sel_video));
+        assert_eq!(res_video.len(), 1);
+        assert_eq!(res_video[0].jobid, "v1");
     }
 }

@@ -1,6 +1,9 @@
 export type CourseType = "all" | "course" | "archive" | "other";
 export type JobType = "video" | "document" | "read" | "live" | "workid";
 
+/** 前端选中状态中表示"待解锁章节占位项"的哨兵 ID（发给后端时会转为 selectedJobIds: []） */
+export const LOCKED_CHAPTER_JOB_ID = "__locked_chapter__";
+
 /** 课程信息 */
 export interface Course {
   id: string;
@@ -57,12 +60,16 @@ export interface FlatCourseJob extends CourseJob {
   pointTitle: string;
   hasFinished: boolean;
   needUnlock: boolean;
+  /** 是否为尚未开放的闯关锁定章节占位项 */
+  isLockedChapter?: boolean;
 }
 
 /** 学习范围中的章节选择 */
 export interface CoursePointSelection {
   pointId: string;
   selectedJobIds: string[];
+  /** 待解锁章节解锁后按任务类型过滤（为空表示执行全部未完成任务） */
+  selectedJobTypes?: JobType[];
 }
 
 /** 单门课程的学习范围 */

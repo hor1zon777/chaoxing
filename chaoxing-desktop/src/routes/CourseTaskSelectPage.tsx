@@ -72,6 +72,8 @@ export function CourseTaskSelectPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [courseId, activateCourse]);
 
+  const courseTree = courseId ? courseTrees[courseId] : undefined;
+
   const flatJobs = useMemo(
     () => (courseId ? getFlatJobsForCourse(courseId) : []),
     [courseId, getFlatJobsForCourse, courseTrees],
@@ -79,7 +81,9 @@ export function CourseTaskSelectPage() {
 
   const filteredJobs = useMemo(() => {
     if (selectedJobTypes.length === 0) return flatJobs;
-    return flatJobs.filter((job) => selectedJobTypes.includes(job.jobType));
+    return flatJobs.filter(
+      (job) => job.isLockedChapter || selectedJobTypes.includes(job.jobType),
+    );
   }, [flatJobs, selectedJobTypes]);
 
   const selectedJobKeys = useMemo(() => {
@@ -100,8 +104,16 @@ export function CourseTaskSelectPage() {
 
   const selectedJobCount = selectedJobKeys.length;
   const completedJobCount = useMemo(() => flatJobs.filter((job) => job.isCompleted).length, [flatJobs]);
+  const lockedChapterCount = useMemo(
+    () => flatJobs.filter((job) => job.isLockedChapter && !job.isCompleted).length,
+    [flatJobs],
+  );
+  const unlockedJobCount = flatJobs.length - lockedChapterCount;
   const pendingJobCount = flatJobs.length - completedJobCount;
-  const chapterCount = useMemo(() => new Set(flatJobs.map((job) => job.pointId)).size, [flatJobs]);
+  const chapterCount = useMemo(
+    () => (courseTree ? courseTree.points.length : new Set(flatJobs.map((job) => job.pointId)).size),
+    [courseTree, flatJobs],
+  );
   const completionRate = flatJobs.length > 0 ? Math.round((completedJobCount / flatJobs.length) * 100) : 0;
 
   const isLoading = coursesLoading || (course ? treeLoadingIds.includes(course.id) : false);
@@ -230,8 +242,20 @@ export function CourseTaskSelectPage() {
               gap: 16,
             }}
           >
-            <Metric label="章节数" value={chapterCount} hint="可配置章节" />
-            <Metric label="任务总数" value={flatJobs.length} hint="当前课程全部任务点" />
+            <Metric
+              label="章节数"
+              value={chapterCount}
+              hint={lockedChapterCount > 0 ? `含 ${lockedChapterCount} 个待解锁` : "可配置章节"}
+            />
+            <Metric
+              label="任务总数"
+              value={flatJobs.length}
+              hint={
+                lockedChapterCount > 0
+                  ? `${unlockedJobCount} 已开放 + ${lockedChapterCount} 待解锁`
+                  : "当前课程全部任务点"
+              }
+            />
             <Metric label="未完成" value={pendingJobCount} hint="可继续学习" />
             <Metric label="已选任务" value={selectedJobCount} hint="将带入任务执行页" />
           </div>
@@ -324,6 +348,20 @@ export function CourseTaskSelectPage() {
         <section style={{ padding: "0 22px 24px" }}>
           <div style={{ maxWidth: 1024, margin: "0 auto" }}>
             <Alert type="error" message={error} style={{ borderRadius: 11 }} />
+          </div>
+        </section>
+      ) : null}
+
+      {!isLoading && (courseTree?.hasLocked || lockedChapterCount > 0) ? (
+        <section style={{ padding: "0 22px 20px" }}>
+          <div style={{ maxWidth: 1024, margin: "0 auto" }}>
+            <Alert
+              type="warning"
+              showIcon
+              message={`闯关解锁模式：共 ${chapterCount} 个章节（${unlockedJobCount} 个已开放任务，${lockedChapterCount} 个待解锁章节）`}
+              description="需完成之前闯关任务点后，后续章节才会解锁。勾选待解锁章节后，执行时将严格按章节顺序串行学习，前置完成后自动解锁并拉取后续任务点。"
+              style={{ borderRadius: 11 }}
+            />
           </div>
         </section>
       ) : null}
@@ -567,19 +605,39 @@ export function CourseTaskSelectPage() {
                         >
                           {job.name}
                         </div>
+                        {job.isLockedChapter ? (
+                          <div
+                            style={{
+                              fontFamily: "var(--apple-font-text)",
+                              fontSize: 13,
+                              color: "var(--apple-color-ink-muted-48)",
+                              marginTop: 4,
+                            }}
+                          >
+                            需完成之前闯关任务点，该章节才能解锁；勾选后将在解锁时自动拉取并执行
+                          </div>
+                        ) : null}
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
                           {job.isCompleted ? (
                             <Tag tone="success">已完成</Tag>
+                          ) : job.isLockedChapter ? (
+                            <Tag tone="warning">需前置闯关解锁</Tag>
                           ) : (
                             <Tag>未完成</Tag>
                           )}
-                          {job.needUnlock ? <Tag tone="warning">待开放</Tag> : null}
+                          {!job.isLockedChapter && job.needUnlock ? (
+                            <Tag tone="warning">待开放</Tag>
+                          ) : null}
                           {job.hasFinished ? <Tag tone="neutral">章节已完成</Tag> : null}
-                          <Tag tone="neutral">{job.pointTitle}</Tag>
+                          {!job.isLockedChapter ? (
+                            <Tag tone="neutral">{job.pointTitle}</Tag>
+                          ) : null}
                         </div>
                       </div>
                     </div>
-                    <Tag tone={getJobTypeTone(job.jobType)}>{job.typeLabel}</Tag>
+                    <Tag tone={job.isLockedChapter ? "warning" : getJobTypeTone(job.jobType)}>
+                      {job.typeLabel}
+                    </Tag>
                   </div>
                 );
               })}

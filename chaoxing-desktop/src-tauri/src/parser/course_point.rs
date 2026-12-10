@@ -18,6 +18,7 @@ struct Selectors {
     click_title: Selector,
     job_count: Selector,
     hover_tips: Selector,
+    chuangguan_icon: Selector,
     id_re: Regex,
 }
 
@@ -31,6 +32,7 @@ fn selectors() -> &'static Selectors {
         click_title: Selector::parse("a.clicktitle").unwrap(),
         job_count: Selector::parse("input.knowledgeJobCount").unwrap(),
         hover_tips: Selector::parse("span.bntHoverTips").unwrap(),
+        chuangguan_icon: Selector::parse(".icon-chuangguan").unwrap(),
         id_re: Regex::new(r"^cur(\d{1,20})$").unwrap(),
     })
 }
@@ -110,25 +112,24 @@ fn extract_points_from_chapter(
 
         // 提取任务数量和解锁状态
         let mut job_count: u32 = 1; // 默认为 1
-        let mut need_unlock = false;
-
         if let Some(input) = point.select(&sel.job_count).next() {
             if let Some(val) = input.value().attr("value") {
                 job_count = val.parse().unwrap_or(1);
             }
-        } else if let Some(tips) = point.select(&sel.hover_tips).next() {
-            let tips_text = tips.text().collect::<String>();
-            if tips_text.contains("解锁") {
-                need_unlock = true;
-            }
         }
 
-        // 判断是否已完成
-        let has_finished = point
+        let tips_text = point
             .select(&sel.hover_tips)
             .next()
-            .map(|tips| tips.text().collect::<String>().contains("已完成"))
-            .unwrap_or(false);
+            .map(|tips| tips.text().collect::<String>())
+            .unwrap_or_default();
+
+        let need_unlock = tips_text.contains("解锁")
+            || tips_text.contains("闯关")
+            || point.select(&sel.chuangguan_icon).next().is_some();
+
+        // 判断是否已完成
+        let has_finished = tips_text.contains("已完成");
 
         point_list.push(ChapterPoint {
             id: point_id,
@@ -205,15 +206,32 @@ mod tests {
                     <span class="bntHoverTips">需要解锁</span>
                 </div>
             </li>
+            <li>
+                <div class="chapter_item" id="cur1252611274">
+                    <div class="catalog_title">
+                        <div class="catalog_name newCatalog_name">
+                            <a class="clicktitle"><span class="catalog_sbar">1.2</span> 结构的完整</a>
+                        </div>
+                        <div class="catalog_task">
+                            <div class="catalog_state catalog_jindu icon-chuangguan catalog_tishi240">
+                                <span class="bntHoverTips">需完成之前闯关任务点，该章节才能解锁<i></i></span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </li>
         </div>
         </body></html>
         "#;
 
         let result = parse_course_point(html).unwrap();
         assert!(result.has_locked);
-        assert_eq!(result.points.len(), 1);
+        assert_eq!(result.points.len(), 2);
         assert!(result.points[0].need_unlock);
-        assert_eq!(result.points[0].job_count, 1); // 默认值
+        assert_eq!(result.points[0].job_count, 1);
+        assert_eq!(result.points[1].id, "1252611274");
+        assert!(result.points[1].need_unlock);
+        assert!(!result.points[1].has_finished);
     }
 
     #[test]

@@ -75,7 +75,11 @@ pub struct CourseSelectionTree {
 #[serde(rename_all = "camelCase")]
 pub struct CoursePointSelection {
     pub point_id: String,
+    #[serde(default)]
     pub selected_job_ids: Vec<String>,
+    /// 当 selected_job_ids 为空（如选中的是待解锁章节）时，可按任务类型过滤解锁后执行的任务；为空表示全部未完成任务
+    #[serde(default)]
+    pub selected_job_types: Vec<JobType>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

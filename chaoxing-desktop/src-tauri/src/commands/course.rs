@@ -60,9 +60,27 @@ pub async fn get_course_selection_tree(
     let clazz_id = Arc::new(clazz_id);
     let cpi = Arc::new(cpi);
 
+    let mut collected: Vec<(usize, ChapterSelectionPoint)> = Vec::new();
     let mut set: JoinSet<Result<(usize, ChapterSelectionPoint), AppError>> = JoinSet::new();
 
     for (idx, point) in chapter_tree.points.into_iter().enumerate() {
+        // 已锁定的闯关章节无法提前读取任务卡片（服务端仅返回"章节未开放"），
+        // 直接保留节点信息避免数百次无效 HTTP 请求并确保前端完整展示待解锁章节。
+        if point.need_unlock {
+            collected.push((
+                idx,
+                ChapterSelectionPoint {
+                    id: point.id,
+                    title: point.title,
+                    job_count: point.job_count,
+                    has_finished: point.has_finished,
+                    need_unlock: true,
+                    jobs: Vec::new(),
+                },
+            ));
+            continue;
+        }
+
         let semaphore = semaphore.clone();
         let client = client.clone();
         let course_id = course_id.clone();
@@ -74,7 +92,7 @@ pub async fn get_course_selection_tree(
                 .acquire_owned()
                 .await
                 .map_err(|e| AppError::Other(format!("信号量获取失败: {}", e)))?;
-            let (jobs, _) = course_card::get_job_list_fast(
+            let (jobs, job_info) = course_card::get_job_list_fast(
                 &client,
                 &course_id,
                 &clazz_id,
@@ -82,14 +100,20 @@ pub async fn get_course_selection_tree(
                 &cpi,
             )
             .await?;
+            let is_locked = point.need_unlock || job_info.not_open;
+            let job_count = if is_locked && jobs.is_empty() {
+                point.job_count
+            } else {
+                jobs.len() as u32
+            };
             Ok((
                 idx,
                 ChapterSelectionPoint {
                     id: point.id,
                     title: point.title,
-                    job_count: jobs.len() as u32,
+                    job_count,
                     has_finished: point.has_finished,
-                    need_unlock: point.need_unlock,
+                    need_unlock: is_locked,
                     jobs: convert_jobs(jobs),
                 },
             ))
@@ -97,16 +121,16 @@ pub async fn get_course_selection_tree(
     }
 
     // 收集并按原章节顺序排序
-    let mut collected: Vec<(usize, ChapterSelectionPoint)> = Vec::new();
     while let Some(joined) = set.join_next().await {
         let pair = joined.map_err(|e| AppError::Other(format!("join 失败: {}", e)))??;
         collected.push(pair);
     }
     collected.sort_by_key(|(idx, _)| *idx);
-    let points = collected.into_iter().map(|(_, p)| p).collect();
+    let points: Vec<ChapterSelectionPoint> = collected.into_iter().map(|(_, p)| p).collect();
+    let has_locked = chapter_tree.has_locked || points.iter().any(|p| p.need_unlock);
 
     Ok(CourseSelectionTree {
-        has_locked: chapter_tree.has_locked,
+        has_locked,
         points,
     })
 }

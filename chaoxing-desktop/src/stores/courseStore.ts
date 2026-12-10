@@ -1,12 +1,13 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
-import type {
-  Course,
-  CourseLearningSelection,
-  CourseSelectionTree,
-  CourseType,
-  FlatCourseJob,
-  JobType,
+import {
+  LOCKED_CHAPTER_JOB_ID,
+  type Course,
+  type CourseLearningSelection,
+  type CourseSelectionTree,
+  type CourseType,
+  type FlatCourseJob,
+  type JobType,
 } from "../types/course";
 
 /** 课程状态 */
@@ -92,16 +93,26 @@ function buildSelectionFromTree(
     cpi: course.cpi,
     title: course.title,
     selectedPoints: tree.points
-      .map((point) => ({
-        pointId: point.id,
-        selectedJobIds: point.jobs
+      .map((point) => {
+        if (point.jobs.length === 0 && point.needUnlock && !point.hasFinished) {
+          return {
+            pointId: point.id,
+            selectedJobIds: [LOCKED_CHAPTER_JOB_ID],
+            selectedJobTypes: types.length > 0 ? [...types] : undefined,
+          };
+        }
+        const selectedJobIds = point.jobs
           .filter(
             (job) =>
               !job.isCompleted &&
               (types.length === 0 || types.includes(job.jobType)),
           )
-          .map((job) => job.id),
-      }))
+          .map((job) => job.id);
+        return {
+          pointId: point.id,
+          selectedJobIds,
+        };
+      })
       .filter((point) => point.selectedJobIds.length > 0),
   };
 }
@@ -141,11 +152,13 @@ function buildSelectionStateUpdate(
 function buildSelectedPointsFromMap(
   tree: CourseSelectionTree | undefined,
   pointJobMap: Map<string, Set<string>>,
+  prevJobTypesMap?: Map<string, JobType[] | undefined>,
 ): CourseLearningSelection["selectedPoints"] {
   if (!tree) {
     return Array.from(pointJobMap.entries()).map(([pointId, selectedJobIds]) => ({
       pointId,
       selectedJobIds: Array.from(selectedJobIds),
+      selectedJobTypes: prevJobTypesMap?.get(pointId),
     }));
   }
 
@@ -155,11 +168,25 @@ function buildSelectedPointsFromMap(
       if (!selectedJobIds || selectedJobIds.size === 0) {
         return null;
       }
+      if (point.jobs.length === 0 && point.needUnlock) {
+        if (!selectedJobIds.has(LOCKED_CHAPTER_JOB_ID)) {
+          return null;
+        }
+        return {
+          pointId: point.id,
+          selectedJobIds: [LOCKED_CHAPTER_JOB_ID],
+          selectedJobTypes: prevJobTypesMap?.get(point.id),
+        };
+      }
+      const matchedIds = point.jobs
+        .map((job) => job.id)
+        .filter((jobId) => selectedJobIds.has(jobId));
+      if (matchedIds.length === 0) {
+        return null;
+      }
       return {
         pointId: point.id,
-        selectedJobIds: point.jobs
-          .map((job) => job.id)
-          .filter((jobId) => selectedJobIds.has(jobId)),
+        selectedJobIds: matchedIds,
       };
     })
     .filter((point): point is NonNullable<typeof point> => point !== null);
@@ -170,15 +197,38 @@ function buildFlatJobs(tree: CourseSelectionTree | undefined): FlatCourseJob[] {
     return [];
   }
 
-  return tree.points.flatMap((point) =>
-    point.jobs.map((job) => ({
-      ...job,
-      pointId: point.id,
-      pointTitle: point.title,
-      hasFinished: point.hasFinished,
-      needUnlock: point.needUnlock,
-    })),
-  );
+  return tree.points.flatMap((point): FlatCourseJob[] => {
+    if (point.jobs.length > 0) {
+      return point.jobs.map((job) => ({
+        ...job,
+        pointId: point.id,
+        pointTitle: point.title,
+        hasFinished: point.hasFinished,
+        needUnlock: point.needUnlock,
+        isLockedChapter: false,
+      }));
+    }
+
+    // 闯关锁定章节尚未开放，服务端不返回内部任务卡片；保留章节占位条目以便展示与勾选
+    if (point.needUnlock) {
+      return [
+        {
+          id: LOCKED_CHAPTER_JOB_ID,
+          name: point.title,
+          jobType: "video" as JobType,
+          typeLabel: "待解锁章节",
+          isCompleted: point.hasFinished,
+          pointId: point.id,
+          pointTitle: point.title,
+          hasFinished: point.hasFinished,
+          needUnlock: true,
+          isLockedChapter: true,
+        },
+      ];
+    }
+
+    return [];
+  });
 }
 
 // 模块级 in-flight Promise 表：避免对同一课程的重复 fetch_course_selection_tree 调用
@@ -285,12 +335,19 @@ export const useCourseStore = create<CourseState>((set, get) => ({
     const selectedPoints = selection.selectedPoints.filter((item) => item.pointId !== pointId);
 
     if (checked && point) {
-      selectedPoints.push({
-        pointId,
-        selectedJobIds: point.jobs
-        .filter((job) => !job.isCompleted)
-        .map((job) => job.id),
-      });
+      if (point.jobs.length === 0 && point.needUnlock && !point.hasFinished) {
+        selectedPoints.push({
+          pointId,
+          selectedJobIds: [LOCKED_CHAPTER_JOB_ID],
+        });
+      } else {
+        selectedPoints.push({
+          pointId,
+          selectedJobIds: point.jobs
+            .filter((job) => !job.isCompleted)
+            .map((job) => job.id),
+        });
+      }
     }
 
     set(
@@ -366,6 +423,9 @@ export const useCourseStore = create<CourseState>((set, get) => ({
     const pointJobMap = new Map(
       selection.selectedPoints.map((point) => [point.pointId, new Set(point.selectedJobIds)]),
     );
+    const prevJobTypesMap = new Map(
+      selection.selectedPoints.map((point) => [point.pointId, point.selectedJobTypes]),
+    );
 
     jobs.forEach((job) => {
       const currentSet = pointJobMap.get(job.pointId) ?? new Set<string>();
@@ -390,7 +450,11 @@ export const useCourseStore = create<CourseState>((set, get) => ({
     set(
       buildSelectionStateUpdate(state, course, {
         ...selection,
-        selectedPoints: buildSelectedPointsFromMap(state.courseTrees[course.id], pointJobMap),
+        selectedPoints: buildSelectedPointsFromMap(
+          state.courseTrees[course.id],
+          pointJobMap,
+          prevJobTypesMap,
+        ),
       }),
     );
   },
@@ -400,7 +464,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
   getSelectedLearningSelections: () => {
     const { selectedCourseIds, courses, learningSelections } = get();
     return selectedCourseIds
-      .map((courseId) => {
+      .map((courseId): CourseLearningSelection | null => {
         const course = courses.find((item) => item.id === courseId);
         if (!course) {
           return null;
@@ -414,7 +478,16 @@ export const useCourseStore = create<CourseState>((set, get) => ({
           clazzId: course.clazzId,
           cpi: course.cpi,
           title: course.title,
-          selectedPoints: selection.selectedPoints,
+          selectedPoints: selection.selectedPoints.map((point) => {
+            const isLockedPlaceholder = point.selectedJobIds.includes(LOCKED_CHAPTER_JOB_ID);
+            return {
+              pointId: point.pointId,
+              selectedJobIds: isLockedPlaceholder
+                ? []
+                : point.selectedJobIds,
+              selectedJobTypes: point.selectedJobTypes ?? [],
+            };
+          }),
         };
       })
       .filter((item): item is CourseLearningSelection => item !== null);

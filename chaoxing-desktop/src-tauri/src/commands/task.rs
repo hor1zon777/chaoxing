@@ -210,13 +210,24 @@ pub async fn start_course_tasks(
                 .iter()
                 .map(|point| point.selected_job_ids.len())
                 .sum::<usize>();
+            let locked_points = course
+                .selected_points
+                .iter()
+                .filter(|point| point.selected_job_ids.is_empty())
+                .count();
+
+            let detail_text = if locked_points > 0 {
+                format!(
+                    "{} 个章节，{} 个已开放任务，{} 个待解锁章节",
+                    selected_points, selected_jobs, locked_points
+                )
+            } else {
+                format!("{} 个章节，{} 个任务", selected_points, selected_jobs)
+            };
 
             let _ = tx.send(TaskEvent::Log {
                 level: "info".to_string(),
-                message: format!(
-                    "开始学习课程: {} ({} 个章节，{} 个任务)",
-                    course.title, selected_points, selected_jobs
-                ),
+                message: format!("开始学习课程: {} ({})", course.title, detail_text),
                 timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
             });
 

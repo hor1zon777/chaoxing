@@ -132,15 +132,19 @@ def _extract_points_from_chapter(chapter_unit) -> List[Dict[str, Any]]:
         # 提取任务数量
         job_count = 1  # 默认为1
         need_unlock = False
+        hover_tips = point.select_one("span.bntHoverTips")
+        tips_text = hover_tips.text if hover_tips else ""
         if point.select_one("input.knowledgeJobCount"):
             job_count = point.select_one("input.knowledgeJobCount").attrs["value"]
-        elif point.select_one("span.bntHoverTips") and "解锁" in point.select_one("span.bntHoverTips").text:
+        if (
+            "解锁" in tips_text
+            or "闯关" in tips_text
+            or point.select_one(".icon-chuangguan") is not None
+        ):
             need_unlock = True
 
         # 判断是否已完成
-        is_finished = False
-        if point.select_one("span.bntHoverTips") and "已完成" in point.select_one("span.bntHoverTips").text:
-            is_finished = True
+        is_finished = "已完成" in tips_text
 
         point_detail = {
             "id": point_id,
