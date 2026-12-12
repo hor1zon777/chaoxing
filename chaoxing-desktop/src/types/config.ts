@@ -32,6 +32,8 @@ export interface AppConfig {
   aiMinInterval: number;
   /** AI 未返回答案时的重试次数（不含首次请求，0 表示不重试） */
   aiRetryTimes: number;
+  /** AI 单次合并提问的小题数量（单选/多选/判断/填空合并，1 表示逐题提问） */
+  aiBatchSize: number;
   /** SiliconFlow 密钥 */
   siliconflowKey: string;
   /** SiliconFlow 模型 */

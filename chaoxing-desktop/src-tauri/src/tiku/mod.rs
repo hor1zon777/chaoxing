@@ -53,6 +53,8 @@ fn re_score_suffix() -> &'static Regex {
     })
 }
 
+pub use ai::BatchQuestion;
+
 /// 题库查询结果
 #[derive(Debug, Clone)]
 pub struct QueryResult {
@@ -186,14 +188,17 @@ fn build_single_provider(name: &str, config: &AppConfig) -> TikuProvider {
                     config.ai_endpoint.trim(),
                     config.ai_model.trim()
                 );
-                TikuProvider::Ai(ai::TikuAi::new(
-                    &config.ai_endpoint,
-                    &config.ai_key,
-                    &config.ai_model,
-                    &config.ai_proxy,
-                    config.ai_min_interval,
-                    config.ai_retry_times,
-                ))
+                TikuProvider::Ai(
+                    ai::TikuAi::new(
+                        &config.ai_endpoint,
+                        &config.ai_key,
+                        &config.ai_model,
+                        &config.ai_proxy,
+                        config.ai_min_interval,
+                        config.ai_retry_times,
+                    )
+                    .with_batch_size(config.ai_batch_size),
+                )
             }
         }
         "siliconflow" => {
@@ -201,13 +206,16 @@ fn build_single_provider(name: &str, config: &AppConfig) -> TikuProvider {
                 tracing::error!("SiliconFlow 题库配置不完整，请填写 Key");
                 TikuProvider::Disabled
             } else {
-                TikuProvider::SiliconFlow(siliconflow::TikuSiliconFlow::new(
-                    &config.siliconflow_endpoint,
-                    &config.siliconflow_key,
-                    &config.siliconflow_model,
-                    config.ai_min_interval,
-                    config.ai_retry_times,
-                ))
+                TikuProvider::SiliconFlow(
+                    siliconflow::TikuSiliconFlow::new(
+                        &config.siliconflow_endpoint,
+                        &config.siliconflow_key,
+                        &config.siliconflow_model,
+                        config.ai_min_interval,
+                        config.ai_retry_times,
+                    )
+                    .with_batch_size(config.ai_batch_size),
+                )
             }
         }
         other => {
@@ -380,6 +388,240 @@ impl TikuManager {
             answer: None,
             source: "none".to_string(),
         }
+    }
+
+    /// 批量查询题目答案（带缓存、答案校验与 AI 小题合并提问）
+    ///
+    /// 对应 Python Tiku.query_all() + TikuFallback._query_all()
+    pub async fn query_all_with_feedback(
+        &self,
+        questions: &[BatchQuestion<'_>],
+        feedback: Option<&[String]>,
+    ) -> Vec<QueryResult> {
+        if self.disabled {
+            return vec![
+                QueryResult {
+                    answer: None,
+                    source: "disabled".to_string(),
+                };
+                questions.len()
+            ];
+        }
+
+        let mut results: Vec<QueryResult> = vec![
+            QueryResult {
+                answer: None,
+                source: "none".to_string(),
+            };
+            questions.len()
+        ];
+
+        let skip_cache = feedback.is_some_and(|f| !f.is_empty());
+        let mut processed_titles: Vec<String> = Vec::with_capacity(questions.len());
+        let mut pending_indices: Vec<usize> = Vec::new();
+
+        for (idx, q) in questions.iter().enumerate() {
+            let title = preprocess_title(q.title);
+            tracing::debug!("原始标题: {} -> 处理后: {}", q.title, title);
+            if !skip_cache {
+                if let Some(cached) = self.cache.get(&title).await {
+                    tracing::info!("从缓存中获取答案: {} -> {}", title, cached);
+                    results[idx] = QueryResult {
+                        answer: Some(cached.trim().to_string()),
+                        source: "cache".to_string(),
+                    };
+                    processed_titles.push(title);
+                    continue;
+                }
+            }
+            processed_titles.push(title);
+            pending_indices.push(idx);
+        }
+
+        if pending_indices.is_empty() {
+            return results;
+        }
+
+        let remaining = self
+            .query_provider_batch(
+                &self.provider,
+                questions,
+                &processed_titles,
+                pending_indices,
+                feedback,
+                &mut results,
+            )
+            .await;
+
+        for idx in remaining {
+            tracing::error!(
+                "从{}获取答案失败: {}",
+                self.provider.name(),
+                processed_titles[idx]
+            );
+        }
+
+        results
+    }
+
+    /// 按子题库执行批量查询，返回仍未命中的题目索引列表
+    fn query_provider_batch<'a>(
+        &'a self,
+        provider: &'a TikuProvider,
+        questions: &'a [BatchQuestion<'_>],
+        processed_titles: &'a [String],
+        pending_indices: Vec<usize>,
+        feedback: Option<&'a [String]>,
+        results: &'a mut [QueryResult],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<usize>> + Send + 'a>> {
+        Box::pin(async move {
+            if pending_indices.is_empty() {
+                return pending_indices;
+            }
+
+            match provider {
+                TikuProvider::Fallback(providers) => {
+                    let mut pending = pending_indices;
+                    for sub in providers {
+                        if pending.is_empty() {
+                            break;
+                        }
+                        pending = self
+                            .query_provider_batch(
+                                sub,
+                                questions,
+                                processed_titles,
+                                pending,
+                                feedback,
+                                results,
+                            )
+                            .await;
+                    }
+                    pending
+                }
+                TikuProvider::Ai(t) => {
+                    let sub_questions: Vec<BatchQuestion<'_>> = pending_indices
+                        .iter()
+                        .map(|&idx| BatchQuestion {
+                            title: processed_titles[idx].as_str(),
+                            q_type: questions[idx].q_type,
+                            options: questions[idx].options,
+                        })
+                        .collect();
+                    let true_list = &self.true_list;
+                    let false_list = &self.false_list;
+                    let answers = t
+                        .query_batch_with_feedback_checked(&sub_questions, feedback, |pos, ans| {
+                            answer_check::check_answer(
+                                ans,
+                                sub_questions[pos].q_type,
+                                true_list,
+                                false_list,
+                            )
+                        })
+                        .await;
+
+                    let mut next_pending = Vec::new();
+                    for (orig_idx, ans_opt) in pending_indices.into_iter().zip(answers.into_iter())
+                    {
+                        if let Some(ans) = ans_opt {
+                            tracing::info!(
+                                "从{}获取答案: {} -> {}",
+                                provider.name(),
+                                processed_titles[orig_idx],
+                                ans
+                            );
+                            self.cache.set(&processed_titles[orig_idx], &ans).await;
+                            results[orig_idx] = QueryResult {
+                                answer: Some(ans),
+                                source: "tiku".to_string(),
+                            };
+                        } else {
+                            next_pending.push(orig_idx);
+                        }
+                    }
+                    next_pending
+                }
+                TikuProvider::SiliconFlow(t) => {
+                    let sub_questions: Vec<BatchQuestion<'_>> = pending_indices
+                        .iter()
+                        .map(|&idx| BatchQuestion {
+                            title: processed_titles[idx].as_str(),
+                            q_type: questions[idx].q_type,
+                            options: questions[idx].options,
+                        })
+                        .collect();
+                    let true_list = &self.true_list;
+                    let false_list = &self.false_list;
+                    let answers = t
+                        .query_batch_with_feedback_checked(&sub_questions, feedback, |pos, ans| {
+                            answer_check::check_answer(
+                                ans,
+                                sub_questions[pos].q_type,
+                                true_list,
+                                false_list,
+                            )
+                        })
+                        .await;
+
+                    let mut next_pending = Vec::new();
+                    for (orig_idx, ans_opt) in pending_indices.into_iter().zip(answers.into_iter())
+                    {
+                        if let Some(ans) = ans_opt {
+                            tracing::info!(
+                                "从{}获取答案: {} -> {}",
+                                provider.name(),
+                                processed_titles[orig_idx],
+                                ans
+                            );
+                            self.cache.set(&processed_titles[orig_idx], &ans).await;
+                            results[orig_idx] = QueryResult {
+                                answer: Some(ans),
+                                source: "tiku".to_string(),
+                            };
+                        } else {
+                            next_pending.push(orig_idx);
+                        }
+                    }
+                    next_pending
+                }
+                TikuProvider::Disabled => pending_indices,
+                _ => {
+                    let mut next_pending = Vec::new();
+                    for orig_idx in pending_indices {
+                        if self.delay > 0.0 {
+                            tokio::time::sleep(std::time::Duration::from_secs_f64(self.delay))
+                                .await;
+                        }
+                        let q = &questions[orig_idx];
+                        tracing::info!(
+                            "正在查询: {} [{}]",
+                            processed_titles[orig_idx],
+                            q.q_type
+                        );
+                        if let Some(ans) = self
+                            .query_single_provider(
+                                provider,
+                                &processed_titles[orig_idx],
+                                q.q_type,
+                                q.options,
+                                feedback,
+                            )
+                            .await
+                        {
+                            self.cache.set(&processed_titles[orig_idx], &ans).await;
+                            results[orig_idx] = QueryResult {
+                                answer: Some(ans),
+                                source: "tiku".to_string(),
+                            };
+                        } else {
+                            next_pending.push(orig_idx);
+                        }
+                    }
+                    next_pending
+                }
+            }
+        })
     }
 
     /// 查询单个子题库并校验答案类型（AI/SiliconFlow 校验失败也会纳入重试预算）
@@ -630,5 +872,21 @@ mod tests {
         // 新的任务运行创建新实例时自动恢复
         let fresh_manager = TikuManager::from_config(&config);
         assert!(!fresh_manager.should_skip_subsequent_works());
+    }
+
+    #[test]
+    fn test_from_config_injects_ai_batch_size() {
+        let config = AppConfig {
+            tiku_provider: "AI".to_string(),
+            ai_endpoint: "https://example.com/v1".to_string(),
+            ai_key: "sk-test".to_string(),
+            ai_batch_size: 8,
+            ..Default::default()
+        };
+        let manager = TikuManager::from_config(&config);
+        match &manager.provider {
+            TikuProvider::Ai(ai) => assert_eq!(ai.batch_size(), 8),
+            _ => panic!("expected TikuProvider::Ai"),
+        }
     }
 }

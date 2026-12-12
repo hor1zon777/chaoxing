@@ -25,6 +25,7 @@ pub struct TikuSiliconFlow {
     model_name: String,
     min_interval_secs: u32,
     retry_times: u32,
+    batch_size: usize,
     last_request_time: Mutex<Option<Instant>>,
     client: Client,
 }
@@ -44,17 +45,29 @@ impl TikuSiliconFlow {
             model_name: model_name.to_string(),
             min_interval_secs: min_interval,
             retry_times,
+            batch_size: super::ai::AI_DEFAULT_BATCH_SIZE,
             last_request_time: Mutex::new(None),
             client: Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
+                .timeout(std::time::Duration::from_secs(120))
                 .build()
                 .unwrap_or_default(),
         }
     }
 
+    /// 设置单次合并提问的小题数（最小为 1，1 表示逐题提问）
+    pub fn with_batch_size(mut self, batch_size: u32) -> Self {
+        self.batch_size = (batch_size as usize).max(1);
+        self
+    }
+
     /// 配置的重试次数（不含首次请求）
     pub fn retry_times(&self) -> u32 {
         self.retry_times
+    }
+
+    /// 配置的单次合并小题数量
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
     }
 
     /// 查询题目答案
@@ -84,6 +97,29 @@ impl TikuSiliconFlow {
         q_type: &str,
         options: &str,
         feedback: Option<&[String]>,
+        validate: F,
+    ) -> Option<String>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.query_with_feedback_checked_retries(
+            title,
+            q_type,
+            options,
+            feedback,
+            self.retry_times,
+            validate,
+        )
+        .await
+    }
+
+    async fn query_with_feedback_checked_retries<F>(
+        &self,
+        title: &str,
+        q_type: &str,
+        options: &str,
+        feedback: Option<&[String]>,
+        retry_times: u32,
         mut validate: F,
     ) -> Option<String>
     where
@@ -115,33 +151,210 @@ impl TikuSiliconFlow {
         }
         messages.push(serde_json::json!({ "role": "user", "content": format!("题目：{}\n选项：{}", title, options) }));
 
-        for attempt in 0..=self.retry_times {
+        for attempt in 0..=retry_times {
             if attempt > 0 {
                 tracing::warn!(
                     "硅基流动大模型未返回有效答案，正在进行第 {}/{} 次重试: {}",
                     attempt,
-                    self.retry_times,
+                    retry_times,
                     title
                 );
             }
 
-            if let Some(raw) = self.query_once(&messages).await {
-                let answer = raw.trim().to_string();
-                if !answer.is_empty() && validate(&answer) {
-                    return Some(answer);
+            if let Some(content) = self.request_once(&messages).await {
+                if let Some(raw) = self.parse_response(&content) {
+                    let answer = raw.trim().to_string();
+                    if !answer.is_empty() && validate(&answer) {
+                        return Some(answer);
+                    }
+                    tracing::warn!(
+                        "硅基流动大模型返回的答案类型与题目类型不符，已舍弃: {}",
+                        title
+                    );
                 }
-                tracing::warn!(
-                    "硅基流动大模型返回的答案类型与题目类型不符，已舍弃: {}",
-                    title
-                );
             }
         }
 
         None
     }
 
-    /// 执行单次硅基流动 API 请求并解析答案
-    async fn query_once(&self, messages: &[serde_json::Value]) -> Option<String> {
+    /// 批量查询题目答案（自动按 batch_size 与字符预算合并小题，支持部分补问与格式降级）
+    pub async fn query_batch_with_feedback_checked<F>(
+        &self,
+        questions: &[super::ai::BatchQuestion<'_>],
+        feedback: Option<&[String]>,
+        mut validate: F,
+    ) -> Vec<Option<String>>
+    where
+        F: FnMut(usize, &str) -> bool,
+    {
+        let mut results: Vec<Option<String>> = vec![None; questions.len()];
+        if questions.is_empty() {
+            return results;
+        }
+
+        let groups =
+            super::ai::plan_ai_batches(questions, self.batch_size, super::ai::AI_MAX_BATCH_CHARS);
+        let total_batches = groups.iter().filter(|g| g.len() > 1).count();
+        let mut batch_seq = 0usize;
+
+        for group in groups {
+            if group.len() == 1 {
+                let idx = group[0];
+                let q = &questions[idx];
+                results[idx] = self
+                    .query_with_feedback_checked_retries(
+                        q.title,
+                        q.q_type,
+                        q.options,
+                        feedback,
+                        self.retry_times,
+                        |a| validate(idx, a),
+                    )
+                    .await;
+                continue;
+            }
+
+            batch_seq += 1;
+            tracing::info!(
+                "硅基流动大模型正在合并批量查询 {} 道小题（第 {}/{} 批）",
+                group.len(),
+                batch_seq,
+                total_batches
+            );
+
+            let mut pending: Vec<usize> = group;
+            for attempt in 0..=self.retry_times {
+                if pending.is_empty() {
+                    break;
+                }
+
+                if pending.len() == 1 {
+                    let idx = pending[0];
+                    let q = &questions[idx];
+                    let remaining_retries = self.retry_times.saturating_sub(attempt);
+                    tracing::info!(
+                        "硅基流动大模型对未命中的单道小题改用单题提问重试: {}",
+                        q.title
+                    );
+                    results[idx] = self
+                        .query_with_feedback_checked_retries(
+                            q.title,
+                            q.q_type,
+                            q.options,
+                            feedback,
+                            remaining_retries,
+                            |a| validate(idx, a),
+                        )
+                        .await;
+                    break;
+                }
+
+                if attempt > 0 {
+                    tracing::warn!(
+                        "硅基流动大模型批量提问尚有 {} 道小题未返回有效答案，正在进行第 {}/{} 次重试",
+                        pending.len(),
+                        attempt,
+                        self.retry_times
+                    );
+                }
+
+                let sub_questions: Vec<super::ai::BatchQuestion<'_>> =
+                    pending.iter().map(|&idx| questions[idx]).collect();
+                let mut messages = vec![serde_json::json!({
+                    "role": "system",
+                    "content": super::ai::AI_BATCH_SYSTEM_PROMPT,
+                })];
+                if let Some(fb_text) = super::ai::build_work_feedback_text(feedback) {
+                    messages.push(serde_json::json!({ "role": "system", "content": fb_text }));
+                }
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": super::ai::build_batch_user_content(&sub_questions),
+                }));
+
+                let Some(content) = self.request_once(&messages).await else {
+                    continue;
+                };
+
+                let Some(parsed_map) =
+                    super::ai::parse_batch_ai_response(&content, sub_questions.len())
+                else {
+                    if attempt < self.retry_times {
+                        let remaining_retries = self.retry_times.saturating_sub(attempt + 1);
+                        tracing::warn!(
+                            "硅基流动大模型批量响应格式异常，降级为逐题查询剩余 {} 道小题",
+                            pending.len()
+                        );
+                        for idx in pending {
+                            let q = &questions[idx];
+                            results[idx] = self
+                                .query_with_feedback_checked_retries(
+                                    q.title,
+                                    q.q_type,
+                                    q.options,
+                                    feedback,
+                                    remaining_retries,
+                                    |a| validate(idx, a),
+                                )
+                                .await;
+                        }
+                    }
+                    break;
+                };
+
+                let mut next_pending: Vec<usize> = Vec::new();
+                for (pos, &orig_idx) in pending.iter().enumerate() {
+                    let local_id = pos + 1;
+                    if let Some(raw) = parsed_map.get(&local_id) {
+                        let answer = raw.trim().to_string();
+                        if !answer.is_empty() && validate(orig_idx, &answer) {
+                            results[orig_idx] = Some(answer);
+                            continue;
+                        }
+                        if !answer.is_empty() {
+                            tracing::warn!(
+                                "硅基流动大模型批量返回的答案类型与题目类型不符，已舍弃: {}",
+                                questions[orig_idx].title
+                            );
+                        }
+                    }
+                    next_pending.push(orig_idx);
+                }
+
+                if next_pending.len() == pending.len() {
+                    if attempt < self.retry_times {
+                        let remaining_retries = self.retry_times.saturating_sub(attempt + 1);
+                        tracing::warn!(
+                            "硅基流动大模型批量响应未匹配到有效答案，降级为逐题查询剩余 {} 道小题",
+                            pending.len()
+                        );
+                        for idx in pending {
+                            let q = &questions[idx];
+                            results[idx] = self
+                                .query_with_feedback_checked_retries(
+                                    q.title,
+                                    q.q_type,
+                                    q.options,
+                                    feedback,
+                                    remaining_retries,
+                                    |a| validate(idx, a),
+                                )
+                                .await;
+                        }
+                    }
+                    break;
+                }
+
+                pending = next_pending;
+            }
+        }
+
+        results
+    }
+
+    /// 执行单次硅基流动 API 请求并返回模型回答正文
+    async fn request_once(&self, messages: &[serde_json::Value]) -> Option<String> {
         // 等待请求间隔
         self.wait_for_interval().await;
 
@@ -190,8 +403,9 @@ impl TikuSiliconFlow {
             }
         };
 
-        let content = super::ai::extract_message_answer_text(&json["choices"][0]["message"]);
-        self.parse_response(&content)
+        Some(super::ai::extract_message_answer_text(
+            &json["choices"][0]["message"],
+        ))
     }
 
     /// 解析 AI 响应

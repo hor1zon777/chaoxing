@@ -1278,6 +1278,230 @@ def _parse_non_negative_int(raw, default: int) -> int:
         return default
 
 
+def _parse_positive_int(raw, default: int) -> int:
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+AI_BATCHABLE_TYPES = ('single', 'multiple', 'judgement', 'completion')
+AI_DEFAULT_BATCH_SIZE = 5
+AI_MAX_BATCH_CHARS = 6000
+_AI_TYPE_LABELS = {
+    'single': '单选题',
+    'multiple': '多选题',
+    'judgement': '判断题',
+    'completion': '填空题',
+}
+_AI_BATCH_SYSTEM_PROMPT = (
+    '请根据以下多道题目依次作答，每道题均标明了题号(id)与题型，规则如下：\n'
+    '- 单选题：仅选择1个正确选项，输出该选项的具体内容（不要包含A/B/C/D字母前缀）\n'
+    '- 多选题：选择所有正确选项（通常两个或以上），输出各选项的具体内容（不要包含A/B/C/D字母前缀）\n'
+    '- 判断题：只能回答"正确"或"错误"\n'
+    '- 填空题：直接给出填空内容\n'
+    '请严格以JSON格式输出所有题目的答案，示例回答：'
+    '{"Answers": [{"id": 1, "Answer": ["正确选项内容"]}, {"id": 2, "Answer": ["选项1", "选项2"]}, {"id": 3, "Answer": ["正确"]}]}。'
+    '请确保包含全部题号且不要遗漏，除此之外不要输出任何多余的内容，也不要使用MD语法。'
+    '如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料'
+)
+
+
+def _remove_md_json_wrapper(md_str: str) -> str:
+    pattern = r'^\s*```(?:json)?\s*(.*?)\s*```\s*$'
+    match = re.search(pattern, md_str, re.DOTALL)
+    return match.group(1).strip() if match else md_str.strip()
+
+
+def _clean_ai_options(options: str) -> str:
+    options_list = (options or '').split('\n')
+    cleaned_options = [re.sub(r'^[A-Z]\s*', '', option) for option in options_list]
+    return '\n'.join(cleaned_options)
+
+
+def _format_batch_question_block(item_id: int, q_info: dict) -> str:
+    q_type = q_info.get('type', '')
+    label = _AI_TYPE_LABELS.get(q_type, '简答题')
+    title = q_info.get('title', '')
+    lines = [f'【第{item_id}题】({label})', f'题目：{title}']
+    if q_type in ('single', 'multiple'):
+        cleaned_options = _clean_ai_options(q_info.get('options', ''))
+        lines.append(f'选项：\n{cleaned_options}')
+    return '\n'.join(lines)
+
+
+def _build_batch_user_content(q_list: list[dict]) -> str:
+    blocks = [_format_batch_question_block(idx, q) for idx, q in enumerate(q_list, start=1)]
+    return f'请依次回答以下 {len(q_list)} 道题目：\n\n' + '\n\n'.join(blocks)
+
+
+def _plan_ai_batches(
+    q_list: list[dict],
+    batch_size: int,
+    max_batch_chars: int = AI_MAX_BATCH_CHARS,
+) -> list[list[int]]:
+    """
+    将题目列表按是否可合并及批次上限切分为若干索引组。
+    - single/multiple/judgement/completion 小题可合并（受 batch_size 与字符上限约束）
+    - shortanswer/unknown 等非小题单独成组
+    - batch_size <= 1 时全部逐题独立成组
+    """
+    if batch_size <= 1:
+        return [[idx] for idx in range(len(q_list))]
+
+    batches: list[list[int]] = []
+    current_batch: list[int] = []
+    current_chars = 0
+    single_groups: list[list[int]] = []
+
+    for idx, q in enumerate(q_list):
+        if q.get('type', '') not in AI_BATCHABLE_TYPES:
+            single_groups.append([idx])
+            continue
+
+        item_chars = len(_format_batch_question_block(len(current_batch) + 1, q))
+        if current_batch and (len(current_batch) >= batch_size or current_chars + item_chars > max_batch_chars):
+            batches.append(current_batch)
+            current_batch = []
+            current_chars = 0
+
+        current_batch.append(idx)
+        current_chars += item_chars
+
+    if current_batch:
+        batches.append(current_batch)
+
+    batches.extend(single_groups)
+    return batches
+
+
+def _normalize_batch_answer_value(raw_val) -> Optional[str]:
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, list):
+        parts = []
+        for elem in raw_val:
+            if isinstance(elem, bool):
+                parts.append('正确' if elem else '错误')
+            elif elem is not None:
+                s = str(elem).strip()
+                if s:
+                    parts.append(s)
+        joined = '\n'.join(parts).strip()
+        return joined or None
+    if isinstance(raw_val, bool):
+        return '正确' if raw_val else '错误'
+    text = str(raw_val).strip()
+    return text or None
+
+
+def _parse_batch_item_id(raw_id) -> Optional[int]:
+    if isinstance(raw_id, bool) or raw_id is None:
+        return None
+    if isinstance(raw_id, int):
+        return raw_id
+    match = re.search(r'\d+', str(raw_id))
+    if not match:
+        return None
+    try:
+        return int(match.group(0))
+    except ValueError:
+        return None
+
+
+def _load_json_lenient(raw_text: str):
+    cleaned = _remove_md_json_wrapper(raw_text)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        # 兼容部分模型在 JSON 前后附加说明文字
+        for open_ch, close_ch in (('{', '}'), ('[', ']')):
+            start = cleaned.find(open_ch)
+            end = cleaned.rfind(close_ch)
+            if start != -1 and end > start:
+                try:
+                    return json.loads(cleaned[start:end + 1])
+                except json.JSONDecodeError:
+                    continue
+        raise
+
+
+def _parse_batch_ai_response(answer_text: str, expected_count: int) -> Optional[dict[int, str]]:
+    """
+    解析批量 AI 响应，返回 {1-based id: 答案字符串}。
+    若整体 JSON 结构无效则返回 None（便于触发降级逐题重试）。
+    """
+    try:
+        data = _load_json_lenient(answer_text)
+    except Exception as e:
+        logger.error(
+            f'无法解析大模型批量输出内容: {type(e).__name__}: {e}; 待解析文本长度 {len(answer_text)} 字符'
+        )
+        return None
+
+    items = None
+    if isinstance(data, dict):
+        for key in ('Answers', 'answers', 'Results', 'results', 'data'):
+            if key in data and isinstance(data[key], list):
+                items = data[key]
+                break
+        if items is None:
+            # 兼容 {"1": ["答案"], "2": ["正确"]} 映射格式
+            mapped: dict[int, str] = {}
+            for k, v in data.items():
+                item_id = _parse_batch_item_id(k)
+                if item_id is not None and 1 <= item_id <= expected_count:
+                    ans = _normalize_batch_answer_value(v)
+                    if ans:
+                        mapped[item_id] = ans
+            if mapped:
+                return mapped
+            logger.error(
+                f'无法解析大模型批量输出内容: 缺少 Answers 字段; 待解析文本长度 {len(answer_text)} 字符'
+            )
+            return None
+    elif isinstance(data, list):
+        items = data
+    else:
+        logger.error(
+            f'无法解析大模型批量输出内容: 顶层类型异常; 待解析文本长度 {len(answer_text)} 字符'
+        )
+        return None
+
+    parsed: dict[int, str] = {}
+    positional_fallback: list[Optional[str]] = []
+    has_any_id = False
+
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = None
+        for id_key in ('id', 'Id', 'ID', 'index', 'no'):
+            if id_key in entry:
+                raw_id = entry[id_key]
+                break
+        raw_ans = None
+        for ans_key in ('Answer', 'answer', 'Answers', 'answers'):
+            if ans_key in entry:
+                raw_ans = entry[ans_key]
+                break
+        ans = _normalize_batch_answer_value(raw_ans)
+        item_id = _parse_batch_item_id(raw_id)
+        if item_id is not None:
+            has_any_id = True
+            if 1 <= item_id <= expected_count and ans:
+                parsed[item_id] = ans
+        else:
+            positional_fallback.append(ans)
+
+    if not has_any_id and len(positional_fallback) == expected_count:
+        for idx, ans in enumerate(positional_fallback, start=1):
+            if ans:
+                parsed[idx] = ans
+
+    return parsed
+
+
 def message_answer_text(message) -> str:
     """
     取出模型的回答正文.
@@ -1301,6 +1525,7 @@ class AI(Tiku):
         self._lock = threading.Lock()
         self.work_feedback = None  # 章节检测错误反馈（重做时参考）
         self.retry_times = 3  # 未返回答案时的重试次数（不含首次请求）
+        self.batch_size = AI_DEFAULT_BATCH_SIZE  # 单次合并提问的小题数（1 表示逐题提问）
 
     def set_work_feedback(self, feedback) -> None:
         """
@@ -1346,82 +1571,93 @@ class AI(Tiku):
                 logger.debug(f"API请求间隔过短, 等待 {sleep_time} 秒")
                 time.sleep(sleep_time)
 
+    def _build_client(self):
+        if self.http_proxy:
+            httpx_client = httpx.Client(proxy=self.http_proxy)
+            return OpenAI(http_client=httpx_client, base_url=self.endpoint, api_key=self.key)
+        return OpenAI(base_url=self.endpoint, api_key=self.key)
+
+    def _make_messages(self, system_content: str, user_content: str) -> list:
+        """构造带反馈上下文的消息列表."""
+        feedback_text = self._build_work_feedback_text()
+        messages = [
+            {
+                "role": "system",
+                "content": system_content
+            },
+        ]
+        if feedback_text:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": feedback_text
+                }
+            )
+        messages.append(
+            {
+                "role": "user",
+                "content": user_content
+            }
+        )
+        return messages
+
+    def _request_completion_text(self, client, messages: list) -> Optional[str]:
+        self._wait_for_interval()
+        self.last_request_time = time.time()
+        try:
+            completion = client.chat.completions.create(**self._completion_kwargs(
+                model=self.model,
+                messages=messages,
+            ))
+        except Exception as e:
+            logger.error(f"{self.name}查询异常: {e}")
+            return None
+        try:
+            return message_answer_text(completion.choices[0].message)
+        except Exception as e:
+            logger.error(f"{self.name}读取响应失败: {type(e).__name__}: {e}")
+            return None
+
     def _query(self, q_info: dict):
         with self._lock:
             return self._query_locked(q_info)
 
-    def _query_locked(self, q_info: dict):
-        def remove_md_json_wrapper(md_str):
-            # 使用正则表达式匹配Markdown代码块并提取内容
-            pattern = r'^\s*```(?:json)?\s*(.*?)\s*```\s*$'
-            match = re.search(pattern, md_str, re.DOTALL)
-            return match.group(1).strip() if match else md_str.strip()
-
-        if self.http_proxy:
-            proxy = self.http_proxy
-            httpx_client = httpx.Client(proxy=proxy)
-            client = OpenAI(http_client=httpx_client, base_url=self.endpoint, api_key=self.key)
-        else:
-            client = OpenAI(base_url=self.endpoint, api_key=self.key)
+    def _query_locked(self, q_info: dict, retry_times_override: Optional[int] = None):
+        client = self._build_client()
         # 去除选项字母，防止大模型直接输出字母而非内容
-        options_list = q_info['options'].split('\n')
-        cleaned_options = [re.sub(r"^[A-Z]\s*", "", option) for option in options_list]
-        options = "\n".join(cleaned_options)
-
-        # 上一轮章节检测的错误反馈（若有）
-        feedback_text = self._build_work_feedback_text()
-
-        def _make_messages(system_content: str, user_content: str) -> list:
-            """构造带反馈上下文的消息列表."""
-            messages = [
-                {
-                    "role": "system",
-                    "content": system_content
-                },
-            ]
-            if feedback_text:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": feedback_text
-                    }
-                )
-            messages.append(
-                {
-                    "role": "user",
-                    "content": user_content
-                }
-            )
-            return messages
+        options = _clean_ai_options(q_info.get('options', ''))
 
         # 根据题目类型构造提示词
         if q_info['type'] == "single":
-            messages = _make_messages(
+            messages = self._make_messages(
                 "本题为单选题，你只能选择一个选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
                 f"题目：{q_info['title']}\n选项：{options}"
             )
         elif q_info['type'] == 'multiple':
-            messages = _make_messages(
+            messages = self._make_messages(
                 "本题为多选题，你必须选择两个或以上选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案1\",\n\"答案2\",\n\"答案3\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
                 f"题目：{q_info['title']}\n选项：{options}"
             )
         elif q_info['type'] == 'completion':
-            messages = _make_messages(
+            messages = self._make_messages(
                 "本题为填空题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
                 f"题目：{q_info['title']}"
             )
         elif q_info['type'] == 'judgement':
-            messages = _make_messages(
+            messages = self._make_messages(
                 "本题为判断题，你只能回答正确或者错误，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"正确\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
                 f"题目：{q_info['title']}"
             )
         else:
-            messages = _make_messages(
+            messages = self._make_messages(
                 "本题为简答题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"这是我的答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
                 f"题目：{q_info['title']}"
             )
 
-        retry_times = max(0, int(getattr(self, 'retry_times', 3)))
+        if retry_times_override is None:
+            retry_times = max(0, int(getattr(self, 'retry_times', 3)))
+        else:
+            retry_times = max(0, int(retry_times_override))
         q_type = q_info.get('type', '')
         for attempt in range(retry_times + 1):
             if attempt > 0:
@@ -1429,21 +1665,12 @@ class AI(Tiku):
                     f"{self.name}未返回有效答案，正在进行第 {attempt}/{retry_times} 次重试: {q_info.get('title', '')}"
                 )
 
-            self._wait_for_interval()
-            self.last_request_time = time.time()
-            try:
-                completion = client.chat.completions.create(**self._completion_kwargs(
-                    model=self.model,
-                    messages=messages,
-                ))
-            except Exception as e:
-                logger.error(f"{self.name}查询异常: {e}")
+            answer_text = self._request_completion_text(client, messages)
+            if answer_text is None:
                 continue
 
-            answer_text = ''
             try:
-                answer_text = message_answer_text(completion.choices[0].message)
-                response = json.loads(remove_md_json_wrapper(answer_text))
+                response = json.loads(_remove_md_json_wrapper(answer_text))
                 sep = "\n"
                 parsed = sep.join(response['Answer']).strip()
             except Exception as e:
@@ -1462,6 +1689,129 @@ class AI(Tiku):
 
         return None
 
+    def _query_batch_locked(self, batch_q_list: list[dict]) -> list[Optional[str]]:
+        if len(batch_q_list) <= 1:
+            return [self._query_locked(q) for q in batch_q_list]
+
+        client = self._build_client()
+        retry_times = max(0, int(getattr(self, 'retry_times', 3)))
+        batch_results: list[Optional[str]] = [None] * len(batch_q_list)
+        pending = list(range(len(batch_q_list)))
+
+        for attempt in range(retry_times + 1):
+            if not pending:
+                break
+
+            if len(pending) == 1:
+                idx = pending[0]
+                remaining_retries = retry_times - attempt
+                logger.info(
+                    f"{self.name}对未命中的单道小题改用单题提问重试: {batch_q_list[idx].get('title', '')}"
+                )
+                batch_results[idx] = self._query_locked(batch_q_list[idx], retry_times_override=remaining_retries)
+                break
+
+            if attempt > 0:
+                logger.warning(
+                    f"{self.name}批量提问尚有 {len(pending)} 道小题未返回有效答案，正在进行第 {attempt}/{retry_times} 次重试"
+                )
+
+            sub_q_list = [batch_q_list[i] for i in pending]
+            messages = self._make_messages(
+                _AI_BATCH_SYSTEM_PROMPT,
+                _build_batch_user_content(sub_q_list),
+            )
+            answer_text = self._request_completion_text(client, messages)
+            if answer_text is None:
+                continue
+
+            parsed_map = _parse_batch_ai_response(answer_text, len(sub_q_list))
+            if parsed_map is None:
+                if attempt < retry_times:
+                    remaining_retries = max(0, retry_times - attempt - 1)
+                    logger.warning(
+                        f"{self.name}批量响应格式异常，降级为逐题查询剩余 {len(pending)} 道小题"
+                    )
+                    for idx in pending:
+                        batch_results[idx] = self._query_locked(
+                            batch_q_list[idx],
+                            retry_times_override=remaining_retries,
+                        )
+                break
+
+            next_pending = []
+            for local_id, batch_idx in enumerate(pending, start=1):
+                q_info = batch_q_list[batch_idx]
+                q_type = q_info.get('type', '')
+                ans = parsed_map.get(local_id)
+                if not ans:
+                    next_pending.append(batch_idx)
+                    continue
+                if q_type and not check_answer(ans, q_type, self):
+                    logger.warning(
+                        f"{self.name}批量返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}"
+                    )
+                    next_pending.append(batch_idx)
+                    continue
+                batch_results[batch_idx] = ans
+
+            if len(next_pending) == len(pending):
+                if attempt < retry_times:
+                    remaining_retries = max(0, retry_times - attempt - 1)
+                    logger.warning(
+                        f"{self.name}批量响应未匹配到有效答案，降级为逐题查询剩余 {len(pending)} 道小题"
+                    )
+                    for idx in pending:
+                        batch_results[idx] = self._query_locked(
+                            batch_q_list[idx],
+                            retry_times_override=remaining_retries,
+                        )
+                break
+
+            pending = next_pending
+
+        return batch_results
+
+    def _query_all(self, q_list: list[dict], query_delay: float = 0.0) -> list[Optional[str]]:
+        batch_size = _parse_positive_int(getattr(self, 'batch_size', AI_DEFAULT_BATCH_SIZE), AI_DEFAULT_BATCH_SIZE)
+        if batch_size <= 1 or len(q_list) <= 1:
+            return super()._query_all(q_list, query_delay=query_delay)
+
+        results: list[Optional[str]] = [None] * len(q_list)
+        groups = _plan_ai_batches(q_list, batch_size)
+        batch_groups = [g for g in groups if len(g) > 1]
+        total_batches = len(batch_groups)
+        batch_seq = 0
+
+        for group in groups:
+            if query_delay > 0:
+                time.sleep(query_delay)
+            if len(group) == 1:
+                idx = group[0]
+                try:
+                    results[idx] = self._query(q_list[idx])
+                except Exception as e:
+                    logger.error(f"{self.name} 查询单个题目发生异常: {e}")
+                    results[idx] = None
+                continue
+
+            batch_seq += 1
+            logger.info(
+                f"{self.name} 正在合并批量查询 {len(group)} 道小题（第 {batch_seq}/{total_batches} 批）"
+            )
+            sub_q_list = [q_list[i] for i in group]
+            try:
+                with self._lock:
+                    sub_results = self._query_batch_locked(sub_q_list)
+            except Exception as e:
+                logger.error(f"{self.name} 批量查询发生异常: {e}")
+                sub_results = [None] * len(group)
+
+            for idx, ans in zip(group, sub_results):
+                results[idx] = ans
+
+        return results
+
     def _init_tiku(self):
         self.endpoint = self._conf['endpoint']
         self.key = self._conf['key']
@@ -1469,6 +1819,10 @@ class AI(Tiku):
         self.http_proxy = self._conf['http_proxy']
         self.min_interval_seconds = int(self._conf['min_interval_seconds'])
         self.retry_times = _parse_non_negative_int(self._conf.get('ai_retry_times', 3), 3)
+        self.batch_size = _parse_positive_int(
+            self._conf.get('ai_batch_size', AI_DEFAULT_BATCH_SIZE),
+            AI_DEFAULT_BATCH_SIZE,
+        )
 
     def check_llm_connection(self) -> bool:
         """
@@ -1523,7 +1877,85 @@ class SiliconFlow(Tiku):
         self.name = '硅基流动大模型'
         self.last_request_time = None
         self._lock = threading.Lock()
+        self.work_feedback = None
         self.retry_times = 3
+        self.batch_size = AI_DEFAULT_BATCH_SIZE
+
+    def set_work_feedback(self, feedback) -> None:
+        self.work_feedback = feedback
+
+    def _build_work_feedback_text(self) -> str:
+        fb = self.work_feedback
+        if not fb:
+            return ""
+        if isinstance(fb, str):
+            return fb
+        lines = [
+            "你上一次作答的章节检测中有以下题目回答错误，"
+            "请根据题目与正确答案仔细思考错因，纠正你的判断，本次作答务必保证每道题都正确："
+        ]
+        for item in fb:
+            lines.append(str(item))
+        return "\n".join(lines)
+
+    def _make_messages(self, system_content: str, user_content: str) -> list:
+        feedback_text = self._build_work_feedback_text()
+        messages = [
+            {
+                "role": "system",
+                "content": system_content
+            },
+        ]
+        if feedback_text:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": feedback_text
+                }
+            )
+        messages.append(
+            {
+                "role": "user",
+                "content": user_content
+            }
+        )
+        return messages
+
+    def _request_completion_text(self, messages: list, timeout: int = 60) -> Optional[str]:
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json"
+        }
+        payload = {
+            "model": self.model_name,
+            "messages": messages,
+            "stream": False,
+            "max_tokens": 4096,
+            "temperature": 0.7,
+            "top_p": 0.7,
+            "response_format": {"type": "text"}
+        }
+        self._wait_for_interval()
+        try:
+            response = requests.post(
+                self.api_endpoint,
+                headers=headers,
+                json=payload,
+                timeout=timeout
+            )
+            self.last_request_time = time.time()
+            if response.status_code == 200:
+                result = response.json()
+                msg = result['choices'][0]['message']
+                content = msg.get('content') or ''
+                if not content.strip():
+                    content = msg.get('reasoning_content') or ''
+                return content
+            logger.error(f"API请求失败：{response.status_code} {response.text}")
+            return None
+        except Exception as e:
+            logger.error(f"硅基流动API异常：{e}")
+            return None
 
     def _wait_for_interval(self):
         if self.last_request_time:
@@ -1537,19 +1969,7 @@ class SiliconFlow(Tiku):
         with self._lock:
             return self._query_locked(q_info)
 
-    def _query_locked(self, q_info: dict):
-        def remove_md_json_wrapper(md_str):
-            # 解析可能存在的JSON包装
-            pattern = r'^\s*```(?:json)?\s*(.*?)\s*```\s*$'
-            match = re.search(pattern, md_str, re.DOTALL)
-            return match.group(1).strip() if match else md_str.strip()
-
-        # 构造请求头
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
-        }
-
+    def _query_locked(self, q_info: dict, retry_times_override: Optional[int] = None):
         # 构造系统提示词
         system_prompt = ""
         if q_info['type'] == "single":
@@ -1560,30 +1980,18 @@ class SiliconFlow(Tiku):
             system_prompt = "本题为填空题，请直接给出填空内容，以JSON格式输出：示例回答：{\"Answer\": [\"答案文本\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
         elif q_info['type'] == 'judgement':
             system_prompt = "本题为判断题，请回答'正确'或'错误'，以JSON格式输出：示例回答：{\"Answer\": [\"正确\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
+        else:
+            system_prompt = "本题为简答题，请根据题目直接给出答案，以JSON格式输出：示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
 
-        # 构造请求体
-        payload = {
-            "model": self.model_name,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": system_prompt
-                },
-                {
-                    "role": "user",
-                    "content": f"题目：{q_info['title']}\n选项：{q_info['options']}"
-                }
-            ],
-            "stream": False,
+        messages = self._make_messages(
+            system_prompt,
+            f"题目：{q_info['title']}\n选项：{q_info.get('options', '')}"
+        )
 
-            "max_tokens": 4096,
-
-            "temperature": 0.7,
-            "top_p": 0.7,
-            "response_format": {"type": "text"}
-        }
-
-        retry_times = max(0, int(getattr(self, 'retry_times', 3)))
+        if retry_times_override is None:
+            retry_times = max(0, int(getattr(self, 'retry_times', 3)))
+        else:
+            retry_times = max(0, int(retry_times_override))
         q_type = q_info.get('type', '')
         for attempt in range(retry_times + 1):
             if attempt > 0:
@@ -1591,39 +1999,151 @@ class SiliconFlow(Tiku):
                     f"{self.name}未返回有效答案，正在进行第 {attempt}/{retry_times} 次重试: {q_info.get('title', '')}"
                 )
 
-            self._wait_for_interval()
+            content = self._request_completion_text(messages, timeout=60)
+            if content is None:
+                continue
 
             try:
-                response = requests.post(
-                    self.api_endpoint,
-                    headers=headers,
-                    json=payload,
-                    timeout=30
-                )
-                self.last_request_time = time.time()
-
-                if response.status_code == 200:
-                    result = response.json()
-                    msg = result['choices'][0]['message']
-                    content = msg.get('content') or ''
-                    if not content.strip():
-                        content = msg.get('reasoning_content') or ''
-                    parsed = json.loads(remove_md_json_wrapper(content))
-                    answer = "\n".join(parsed['Answer']).strip()
-                    if not answer:
-                        continue
-                    if q_type and not check_answer(answer, q_type, self):
-                        logger.warning(
-                            f"{self.name}返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}"
-                        )
-                        continue
-                    return answer
-                else:
-                    logger.error(f"API请求失败：{response.status_code} {response.text}")
+                parsed = json.loads(_remove_md_json_wrapper(content))
+                answer = "\n".join(parsed['Answer']).strip()
             except Exception as e:
-                logger.error(f"硅基流动API异常：{e}")
+                logger.error(
+                    f"硅基流动无法解析输出内容: {type(e).__name__}: {e}; 待解析文本长度 {len(content)} 字符"
+                )
+                continue
+
+            if not answer:
+                continue
+            if q_type and not check_answer(answer, q_type, self):
+                logger.warning(
+                    f"{self.name}返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}"
+                )
+                continue
+            return answer
 
         return None
+
+    def _query_batch_locked(self, batch_q_list: list[dict]) -> list[Optional[str]]:
+        if len(batch_q_list) <= 1:
+            return [self._query_locked(q) for q in batch_q_list]
+
+        retry_times = max(0, int(getattr(self, 'retry_times', 3)))
+        batch_results: list[Optional[str]] = [None] * len(batch_q_list)
+        pending = list(range(len(batch_q_list)))
+
+        for attempt in range(retry_times + 1):
+            if not pending:
+                break
+
+            if len(pending) == 1:
+                idx = pending[0]
+                remaining_retries = retry_times - attempt
+                logger.info(
+                    f"{self.name}对未命中的单道小题改用单题提问重试: {batch_q_list[idx].get('title', '')}"
+                )
+                batch_results[idx] = self._query_locked(batch_q_list[idx], retry_times_override=remaining_retries)
+                break
+
+            if attempt > 0:
+                logger.warning(
+                    f"{self.name}批量提问尚有 {len(pending)} 道小题未返回有效答案，正在进行第 {attempt}/{retry_times} 次重试"
+                )
+
+            sub_q_list = [batch_q_list[i] for i in pending]
+            messages = self._make_messages(
+                _AI_BATCH_SYSTEM_PROMPT,
+                _build_batch_user_content(sub_q_list),
+            )
+            content = self._request_completion_text(messages, timeout=120)
+            if content is None:
+                continue
+
+            parsed_map = _parse_batch_ai_response(content, len(sub_q_list))
+            if parsed_map is None:
+                if attempt < retry_times:
+                    remaining_retries = max(0, retry_times - attempt - 1)
+                    logger.warning(
+                        f"{self.name}批量响应格式异常，降级为逐题查询剩余 {len(pending)} 道小题"
+                    )
+                    for idx in pending:
+                        batch_results[idx] = self._query_locked(
+                            batch_q_list[idx],
+                            retry_times_override=remaining_retries,
+                        )
+                break
+
+            next_pending = []
+            for local_id, batch_idx in enumerate(pending, start=1):
+                q_info = batch_q_list[batch_idx]
+                q_type = q_info.get('type', '')
+                ans = parsed_map.get(local_id)
+                if not ans:
+                    next_pending.append(batch_idx)
+                    continue
+                if q_type and not check_answer(ans, q_type, self):
+                    logger.warning(
+                        f"{self.name}批量返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}"
+                    )
+                    next_pending.append(batch_idx)
+                    continue
+                batch_results[batch_idx] = ans
+
+            if len(next_pending) == len(pending):
+                if attempt < retry_times:
+                    remaining_retries = max(0, retry_times - attempt - 1)
+                    logger.warning(
+                        f"{self.name}批量响应未匹配到有效答案，降级为逐题查询剩余 {len(pending)} 道小题"
+                    )
+                    for idx in pending:
+                        batch_results[idx] = self._query_locked(
+                            batch_q_list[idx],
+                            retry_times_override=remaining_retries,
+                        )
+                break
+
+            pending = next_pending
+
+        return batch_results
+
+    def _query_all(self, q_list: list[dict], query_delay: float = 0.0) -> list[Optional[str]]:
+        batch_size = _parse_positive_int(getattr(self, 'batch_size', AI_DEFAULT_BATCH_SIZE), AI_DEFAULT_BATCH_SIZE)
+        if batch_size <= 1 or len(q_list) <= 1:
+            return super()._query_all(q_list, query_delay=query_delay)
+
+        results: list[Optional[str]] = [None] * len(q_list)
+        groups = _plan_ai_batches(q_list, batch_size)
+        batch_groups = [g for g in groups if len(g) > 1]
+        total_batches = len(batch_groups)
+        batch_seq = 0
+
+        for group in groups:
+            if query_delay > 0:
+                time.sleep(query_delay)
+            if len(group) == 1:
+                idx = group[0]
+                try:
+                    results[idx] = self._query(q_list[idx])
+                except Exception as e:
+                    logger.error(f"{self.name} 查询单个题目发生异常: {e}")
+                    results[idx] = None
+                continue
+
+            batch_seq += 1
+            logger.info(
+                f"{self.name} 正在合并批量查询 {len(group)} 道小题（第 {batch_seq}/{total_batches} 批）"
+            )
+            sub_q_list = [q_list[i] for i in group]
+            try:
+                with self._lock:
+                    sub_results = self._query_batch_locked(sub_q_list)
+            except Exception as e:
+                logger.error(f"{self.name} 批量查询发生异常: {e}")
+                sub_results = [None] * len(group)
+
+            for idx, ans in zip(group, sub_results):
+                results[idx] = ans
+
+        return results
 
     def _init_tiku(self):
         # 从配置文件读取参数
@@ -1634,6 +2154,10 @@ class SiliconFlow(Tiku):
 
         self.min_interval = int(self._conf.get('min_interval_seconds', 3))
         self.retry_times = _parse_non_negative_int(self._conf.get('ai_retry_times', 3), 3)
+        self.batch_size = _parse_positive_int(
+            self._conf.get('ai_batch_size', AI_DEFAULT_BATCH_SIZE),
+            AI_DEFAULT_BATCH_SIZE,
+        )
 
     def check_llm_connection(self) -> bool:
         """

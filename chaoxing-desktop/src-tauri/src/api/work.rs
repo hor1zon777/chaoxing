@@ -234,28 +234,27 @@ pub async fn study_work(
             );
         }
 
-        // 搜题并匹配答案（重做轮携带错题反馈并跳过缓存）
+        // 批量搜题并匹配答案（AI 题库自动合并小题减少调用次数；重做轮携带错题反馈并跳过缓存）
         let mut found_answers = 0u32;
         let mut answer_map: HashMap<String, String> = HashMap::new();
         let mut answer_source_map: HashMap<String, String> = HashMap::new();
 
-        for q in &questions_data.questions {
+        let batch_questions: Vec<crate::tiku::BatchQuestion<'_>> = questions_data
+            .questions
+            .iter()
+            .map(|q| crate::tiku::BatchQuestion {
+                title: q.title.as_str(),
+                q_type: question_type_to_str(&q.question_type),
+                options: q.options.as_str(),
+            })
+            .collect();
+
+        let query_results = tiku
+            .query_all_with_feedback(&batch_questions, feedback_history.as_deref())
+            .await;
+
+        for (q, query_result) in questions_data.questions.iter().zip(query_results.iter()) {
             let q_type_str = question_type_to_str(&q.question_type);
-
-            // 搜题延迟
-            if tiku.delay > 0.0 {
-                tokio::time::sleep(std::time::Duration::from_secs_f64(tiku.delay)).await;
-            }
-
-            tracing::info!("正在查询: {} [{}]", q.title, q_type_str);
-            let query_result = tiku
-                .query_with_feedback(
-                    &q.title,
-                    q_type_str,
-                    &q.options,
-                    feedback_history.as_deref(),
-                )
-                .await;
 
             let (answer, source) = if let Some(ref res) = query_result.answer {
                 // 根据题目类型匹配答案到选项

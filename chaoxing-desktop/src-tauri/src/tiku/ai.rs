@@ -6,15 +6,39 @@
 
 use regex::Regex;
 use reqwest::Client;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Instant;
 use tokio::sync::Mutex;
 use tracing;
 
+/// 默认单次合并提问的小题数
+pub const AI_DEFAULT_BATCH_SIZE: usize = 5;
+/// 单次批量请求的最大输入字符预算，防止长题干撑爆上下文或导致输出截断
+pub const AI_MAX_BATCH_CHARS: usize = 6000;
+
+/// 批量查询输入题目引用
+#[derive(Debug, Clone, Copy)]
+pub struct BatchQuestion<'a> {
+    pub title: &'a str,
+    pub q_type: &'a str,
+    pub options: &'a str,
+}
+
+pub(crate) const AI_BATCH_SYSTEM_PROMPT: &str = "请根据以下多道题目依次作答，每道题均标明了题号(id)与题型，规则如下：\n\
+- 单选题：仅选择1个正确选项，输出该选项的具体内容（不要包含A/B/C/D字母前缀）\n\
+- 多选题：选择所有正确选项（通常两个或以上），输出各选项的具体内容（不要包含A/B/C/D字母前缀）\n\
+- 判断题：只能回答\"正确\"或\"错误\"\n\
+- 填空题：直接给出填空内容\n\
+请严格以JSON格式输出所有题目的答案，示例回答：{\"Answers\": [{\"id\": 1, \"Answer\": [\"正确选项内容\"]}, {\"id\": 2, \"Answer\": [\"选项1\", \"选项2\"]}, {\"id\": 3, \"Answer\": [\"正确\"]}]}。\
+请确保包含全部题号且不要遗漏，除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料";
+
 /// Markdown JSON 包装清理正则
 static MD_JSON_RE: OnceLock<Regex> = OnceLock::new();
 /// 选项字母前缀清理正则
 static OPTION_LETTER_RE: OnceLock<Regex> = OnceLock::new();
+/// 题号数字提取正则
+static ITEM_ID_RE: OnceLock<Regex> = OnceLock::new();
 
 fn md_json_re() -> &'static Regex {
     MD_JSON_RE.get_or_init(|| Regex::new(r"(?s)^\s*```(?:json)?\s*(.*?)\s*```\s*$").unwrap())
@@ -22,6 +46,266 @@ fn md_json_re() -> &'static Regex {
 
 fn option_letter_re() -> &'static Regex {
     OPTION_LETTER_RE.get_or_init(|| Regex::new(r"^[A-Z]\s*").unwrap())
+}
+
+fn item_id_re() -> &'static Regex {
+    ITEM_ID_RE.get_or_init(|| Regex::new(r"\d+").unwrap())
+}
+
+pub(crate) fn is_batchable_type(q_type: &str) -> bool {
+    matches!(q_type, "single" | "multiple" | "judgement" | "completion")
+}
+
+pub(crate) fn clean_ai_options(options: &str) -> String {
+    let re = option_letter_re();
+    options
+        .split('\n')
+        .map(|o| re.replace(o, "").to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_batch_question_block(item_id: usize, q: &BatchQuestion<'_>) -> String {
+    let label = match q.q_type {
+        "single" => "单选题",
+        "multiple" => "多选题",
+        "judgement" => "判断题",
+        "completion" => "填空题",
+        _ => "简答题",
+    };
+    if q.q_type == "single" || q.q_type == "multiple" {
+        let cleaned = clean_ai_options(q.options);
+        format!("【第{}题】({})\n题目：{}\n选项：\n{}", item_id, label, q.title, cleaned)
+    } else {
+        format!("【第{}题】({})\n题目：{}", item_id, label, q.title)
+    }
+}
+
+pub(crate) fn build_batch_user_content(questions: &[BatchQuestion<'_>]) -> String {
+    let blocks: Vec<String> = questions
+        .iter()
+        .enumerate()
+        .map(|(idx, q)| format_batch_question_block(idx + 1, q))
+        .collect();
+    format!(
+        "请依次回答以下 {} 道题目：\n\n{}",
+        questions.len(),
+        blocks.join("\n\n")
+    )
+}
+
+/// 将题目列表切分为批量/单题索引组
+pub(crate) fn plan_ai_batches(
+    questions: &[BatchQuestion<'_>],
+    batch_size: usize,
+    max_batch_chars: usize,
+) -> Vec<Vec<usize>> {
+    if batch_size <= 1 {
+        return (0..questions.len()).map(|i| vec![i]).collect();
+    }
+
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut current_batch: Vec<usize> = Vec::new();
+    let mut current_chars: usize = 0;
+    let mut single_groups: Vec<Vec<usize>> = Vec::new();
+
+    for (idx, q) in questions.iter().enumerate() {
+        if !is_batchable_type(q.q_type) {
+            single_groups.push(vec![idx]);
+            continue;
+        }
+
+        let item_chars = format_batch_question_block(current_batch.len() + 1, q)
+            .chars()
+            .count();
+        if !current_batch.is_empty()
+            && (current_batch.len() >= batch_size || current_chars + item_chars > max_batch_chars)
+        {
+            batches.push(std::mem::take(&mut current_batch));
+            current_chars = 0;
+        }
+
+        current_batch.push(idx);
+        current_chars += item_chars;
+    }
+
+    if !current_batch.is_empty() {
+        batches.push(current_batch);
+    }
+    batches.extend(single_groups);
+    batches
+}
+
+fn normalize_batch_answer_value(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(b) => Some(if *b { "正确" } else { "错误" }.to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(|elem| match elem {
+                    serde_json::Value::Bool(b) => {
+                        Some(if *b { "正确" } else { "错误" }.to_string())
+                    }
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    serde_json::Value::String(s) => {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
+            let joined = parts.join("\n").trim().to_string();
+            if joined.is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        }
+        serde_json::Value::Object(_) => None,
+    }
+}
+
+fn parse_batch_item_id(val: &serde_json::Value) -> Option<usize> {
+    match val {
+        serde_json::Value::Number(n) => n.as_u64().and_then(|u| usize::try_from(u).ok()),
+        serde_json::Value::String(s) => item_id_re()
+            .find(s)
+            .and_then(|m| m.as_str().parse::<usize>().ok()),
+        _ => None,
+    }
+}
+
+fn parse_json_lenient(content: &str) -> Result<serde_json::Value, serde_json::Error> {
+    let cleaned = remove_md_json_wrapper(content);
+    match serde_json::from_str::<serde_json::Value>(&cleaned) {
+        Ok(v) => Ok(v),
+        Err(first_err) => {
+            for (open_ch, close_ch) in [('{', '}'), ('[', ']')] {
+                if let (Some(start), Some(end)) = (cleaned.find(open_ch), cleaned.rfind(close_ch)) {
+                    if end > start {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&cleaned[start..=end]) {
+                            return Ok(v);
+                        }
+                    }
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
+/// 解析批量 AI 响应，返回 {1-based id: 答案字符串}
+///
+/// 若整体 JSON 结构无效则返回 None（便于调用方决定降级逐题重试）。
+/// 解析失败只记录异常和字符长度，不记录模型原文。
+pub(crate) fn parse_batch_ai_response(
+    content: &str,
+    expected_count: usize,
+) -> Option<HashMap<usize, String>> {
+    let data = match parse_json_lenient(content) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(
+                "无法解析大模型批量输出内容: {}; 待解析文本长度 {} 字符",
+                e,
+                content.chars().count()
+            );
+            return None;
+        }
+    };
+
+    let items: &[serde_json::Value] = match &data {
+        serde_json::Value::Object(map) => {
+            let found = ["Answers", "answers", "Results", "results", "data"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(|v| v.as_array()));
+            if let Some(arr) = found {
+                arr.as_slice()
+            } else {
+                // 兼容 {"1": ["答案"], "2": ["正确"]} 映射格式
+                let mut mapped = HashMap::new();
+                for (k, v) in map {
+                    if let Some(id) = item_id_re()
+                        .find(k)
+                        .and_then(|m| m.as_str().parse::<usize>().ok())
+                    {
+                        if id >= 1 && id <= expected_count {
+                            if let Some(ans) = normalize_batch_answer_value(v) {
+                                mapped.insert(id, ans);
+                            }
+                        }
+                    }
+                }
+                if !mapped.is_empty() {
+                    return Some(mapped);
+                }
+                tracing::error!(
+                    "无法解析大模型批量输出内容: 缺少 Answers 字段; 待解析文本长度 {} 字符",
+                    content.chars().count()
+                );
+                return None;
+            }
+        }
+        serde_json::Value::Array(arr) => arr.as_slice(),
+        _ => {
+            tracing::error!(
+                "无法解析大模型批量输出内容: 顶层类型异常; 待解析文本长度 {} 字符",
+                content.chars().count()
+            );
+            return None;
+        }
+    };
+
+    let mut parsed: HashMap<usize, String> = HashMap::new();
+    let mut positional_fallback: Vec<Option<String>> = Vec::new();
+    let mut has_any_id = false;
+
+    for entry in items {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let raw_id = ["id", "Id", "ID", "index", "no"]
+            .iter()
+            .find_map(|k| obj.get(*k));
+        let raw_ans = ["Answer", "answer", "Answers", "answers"]
+            .iter()
+            .find_map(|k| obj.get(*k));
+        let ans = raw_ans.and_then(normalize_batch_answer_value);
+        if let Some(id) = raw_id.and_then(parse_batch_item_id) {
+            has_any_id = true;
+            if id >= 1 && id <= expected_count {
+                if let Some(a) = ans {
+                    parsed.insert(id, a);
+                }
+            }
+        } else {
+            positional_fallback.push(ans);
+        }
+    }
+
+    if !has_any_id && positional_fallback.len() == expected_count {
+        for (idx, ans) in positional_fallback.into_iter().enumerate() {
+            if let Some(a) = ans {
+                parsed.insert(idx + 1, a);
+            }
+        }
+    }
+
+    Some(parsed)
 }
 
 /// AI 大模型答题
@@ -32,6 +316,7 @@ pub struct TikuAi {
     proxy: String,
     min_interval_secs: u32,
     retry_times: u32,
+    batch_size: usize,
     last_request_time: Mutex<Option<Instant>>,
     client: Client,
 }
@@ -81,14 +366,26 @@ impl TikuAi {
             proxy: proxy.to_string(),
             min_interval_secs: min_interval,
             retry_times,
+            batch_size: AI_DEFAULT_BATCH_SIZE,
             last_request_time: Mutex::new(None),
             client,
         }
     }
 
+    /// 设置单次合并提问的小题数（最小为 1，1 表示逐题提问）
+    pub fn with_batch_size(mut self, batch_size: u32) -> Self {
+        self.batch_size = (batch_size as usize).max(1);
+        self
+    }
+
     /// 配置的重试次数（不含首次请求）
     pub fn retry_times(&self) -> u32 {
         self.retry_times
+    }
+
+    /// 配置的单次合并小题数量
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
     }
 
     /// 查询题目答案
@@ -118,18 +415,36 @@ impl TikuAi {
         q_type: &str,
         options: &str,
         feedback: Option<&[String]>,
+        validate: F,
+    ) -> Option<String>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.query_with_feedback_checked_retries(
+            title,
+            q_type,
+            options,
+            feedback,
+            self.retry_times,
+            validate,
+        )
+        .await
+    }
+
+    async fn query_with_feedback_checked_retries<F>(
+        &self,
+        title: &str,
+        q_type: &str,
+        options: &str,
+        feedback: Option<&[String]>,
+        retry_times: u32,
         mut validate: F,
     ) -> Option<String>
     where
         F: FnMut(&str) -> bool,
     {
         // 去除选项字母前缀，防止大模型直接输出字母而非内容
-        let re = option_letter_re();
-        let cleaned_options: Vec<String> = options
-            .split('\n')
-            .map(|o| re.replace(o, "").to_string())
-            .collect();
-        let options_text = cleaned_options.join("\n");
+        let options_text = clean_ai_options(options);
 
         // 根据题目类型构造 system prompt（与 Python 完全一致）
         let system_prompt = match q_type {
@@ -163,33 +478,205 @@ impl TikuAi {
         }
         messages.push(serde_json::json!({ "role": "user", "content": user_content }));
 
-        for attempt in 0..=self.retry_times {
+        for attempt in 0..=retry_times {
             if attempt > 0 {
                 tracing::warn!(
                     "AI 大模型未返回有效答案，正在进行第 {}/{} 次重试: {}",
                     attempt,
-                    self.retry_times,
+                    retry_times,
                     title
                 );
             }
 
-            if let Some(raw) = self.query_once(&messages).await {
-                let answer = raw.trim().to_string();
-                if !answer.is_empty() && validate(&answer) {
-                    return Some(answer);
+            if let Some(content) = self.request_once(&messages).await {
+                if let Some(raw) = self.parse_ai_response(&content) {
+                    let answer = raw.trim().to_string();
+                    if !answer.is_empty() && validate(&answer) {
+                        return Some(answer);
+                    }
+                    tracing::warn!(
+                        "AI 大模型返回的答案类型与题目类型不符，已舍弃: {}",
+                        title
+                    );
                 }
-                tracing::warn!(
-                    "AI 大模型返回的答案类型与题目类型不符，已舍弃: {}",
-                    title
-                );
             }
         }
 
         None
     }
 
-    /// 执行单次 OpenAI 兼容请求并解析答案
-    async fn query_once(&self, messages: &[serde_json::Value]) -> Option<String> {
+    /// 批量查询题目答案（自动按 batch_size 与字符预算合并小题，支持部分补问与格式降级）
+    pub async fn query_batch_with_feedback_checked<F>(
+        &self,
+        questions: &[BatchQuestion<'_>],
+        feedback: Option<&[String]>,
+        mut validate: F,
+    ) -> Vec<Option<String>>
+    where
+        F: FnMut(usize, &str) -> bool,
+    {
+        let mut results: Vec<Option<String>> = vec![None; questions.len()];
+        if questions.is_empty() {
+            return results;
+        }
+
+        let groups = plan_ai_batches(questions, self.batch_size, AI_MAX_BATCH_CHARS);
+        let total_batches = groups.iter().filter(|g| g.len() > 1).count();
+        let mut batch_seq = 0usize;
+
+        for group in groups {
+            if group.len() == 1 {
+                let idx = group[0];
+                let q = &questions[idx];
+                results[idx] = self
+                    .query_with_feedback_checked_retries(
+                        q.title,
+                        q.q_type,
+                        q.options,
+                        feedback,
+                        self.retry_times,
+                        |a| validate(idx, a),
+                    )
+                    .await;
+                continue;
+            }
+
+            batch_seq += 1;
+            tracing::info!(
+                "AI 大模型正在合并批量查询 {} 道小题（第 {}/{} 批）",
+                group.len(),
+                batch_seq,
+                total_batches
+            );
+
+            let mut pending: Vec<usize> = group;
+            for attempt in 0..=self.retry_times {
+                if pending.is_empty() {
+                    break;
+                }
+
+                if pending.len() == 1 {
+                    let idx = pending[0];
+                    let q = &questions[idx];
+                    let remaining_retries = self.retry_times.saturating_sub(attempt);
+                    tracing::info!(
+                        "AI 大模型对未命中的单道小题改用单题提问重试: {}",
+                        q.title
+                    );
+                    results[idx] = self
+                        .query_with_feedback_checked_retries(
+                            q.title,
+                            q.q_type,
+                            q.options,
+                            feedback,
+                            remaining_retries,
+                            |a| validate(idx, a),
+                        )
+                        .await;
+                    break;
+                }
+
+                if attempt > 0 {
+                    tracing::warn!(
+                        "AI 大模型批量提问尚有 {} 道小题未返回有效答案，正在进行第 {}/{} 次重试",
+                        pending.len(),
+                        attempt,
+                        self.retry_times
+                    );
+                }
+
+                let sub_questions: Vec<BatchQuestion<'_>> =
+                    pending.iter().map(|&idx| questions[idx]).collect();
+                let mut messages =
+                    vec![serde_json::json!({ "role": "system", "content": AI_BATCH_SYSTEM_PROMPT })];
+                if let Some(fb_text) = build_work_feedback_text(feedback) {
+                    messages.push(serde_json::json!({ "role": "system", "content": fb_text }));
+                }
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": build_batch_user_content(&sub_questions),
+                }));
+
+                let Some(content) = self.request_once(&messages).await else {
+                    continue;
+                };
+
+                let Some(parsed_map) = parse_batch_ai_response(&content, sub_questions.len()) else {
+                    if attempt < self.retry_times {
+                        let remaining_retries = self.retry_times.saturating_sub(attempt + 1);
+                        tracing::warn!(
+                            "AI 大模型批量响应格式异常，降级为逐题查询剩余 {} 道小题",
+                            pending.len()
+                        );
+                        for idx in pending {
+                            let q = &questions[idx];
+                            results[idx] = self
+                                .query_with_feedback_checked_retries(
+                                    q.title,
+                                    q.q_type,
+                                    q.options,
+                                    feedback,
+                                    remaining_retries,
+                                    |a| validate(idx, a),
+                                )
+                                .await;
+                        }
+                    }
+                    break;
+                };
+
+                let mut next_pending: Vec<usize> = Vec::new();
+                for (pos, &orig_idx) in pending.iter().enumerate() {
+                    let local_id = pos + 1;
+                    if let Some(raw) = parsed_map.get(&local_id) {
+                        let answer = raw.trim().to_string();
+                        if !answer.is_empty() && validate(orig_idx, &answer) {
+                            results[orig_idx] = Some(answer);
+                            continue;
+                        }
+                        if !answer.is_empty() {
+                            tracing::warn!(
+                                "AI 大模型批量返回的答案类型与题目类型不符，已舍弃: {}",
+                                questions[orig_idx].title
+                            );
+                        }
+                    }
+                    next_pending.push(orig_idx);
+                }
+
+                if next_pending.len() == pending.len() {
+                    if attempt < self.retry_times {
+                        let remaining_retries = self.retry_times.saturating_sub(attempt + 1);
+                        tracing::warn!(
+                            "AI 大模型批量响应未匹配到有效答案，降级为逐题查询剩余 {} 道小题",
+                            pending.len()
+                        );
+                        for idx in pending {
+                            let q = &questions[idx];
+                            results[idx] = self
+                                .query_with_feedback_checked_retries(
+                                    q.title,
+                                    q.q_type,
+                                    q.options,
+                                    feedback,
+                                    remaining_retries,
+                                    |a| validate(idx, a),
+                                )
+                                .await;
+                        }
+                    }
+                    break;
+                }
+
+                pending = next_pending;
+            }
+        }
+
+        results
+    }
+
+    /// 执行单次 OpenAI 兼容请求并返回模型回答正文
+    async fn request_once(&self, messages: &[serde_json::Value]) -> Option<String> {
         // 等待请求间隔
         self.wait_for_interval().await;
 
@@ -230,8 +717,7 @@ impl TikuAi {
         };
 
         // 提取回复内容（content 有非空白正文时用正文，否则回退 reasoning_content）
-        let content = extract_message_answer_text(&json["choices"][0]["message"]);
-        self.parse_ai_response(&content)
+        Some(extract_message_answer_text(&json["choices"][0]["message"]))
     }
 
     /// 解析 AI 响应，提取 Answer 数组
@@ -623,5 +1109,113 @@ mod tests {
             .await;
         assert_eq!(ans, Some("选项B".to_string()));
         assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_parse_batch_ai_response_variants() {
+        let wrapped = "答案如下：\n```json\n{\"answers\": [{\"id\": \"第1题\", \"answer\": \"选项A\"}, {\"id\": \"2\", \"answer\": [true]}]}\n```";
+        let map = parse_batch_ai_response(wrapped, 2).unwrap();
+        assert_eq!(map.get(&1).map(String::as_str), Some("选项A"));
+        assert_eq!(map.get(&2).map(String::as_str), Some("正确"));
+
+        let mapped = parse_batch_ai_response(r#"{"1": ["选项A"], "2": "错误"}"#, 2).unwrap();
+        assert_eq!(mapped.get(&1).map(String::as_str), Some("选项A"));
+        assert_eq!(mapped.get(&2).map(String::as_str), Some("错误"));
+    }
+
+    #[test]
+    fn test_plan_ai_batches_splits_size_and_separates_shortanswer() {
+        let qs = vec![
+            BatchQuestion { title: "题1", q_type: "single", options: "A 1\nB 2" },
+            BatchQuestion { title: "简答", q_type: "shortanswer", options: "" },
+            BatchQuestion { title: "题2", q_type: "judgement", options: "" },
+            BatchQuestion { title: "题3", q_type: "completion", options: "" },
+        ];
+        let groups = plan_ai_batches(&qs, 2, AI_MAX_BATCH_CHARS);
+        assert_eq!(groups, vec![vec![0, 2], vec![3], vec![1]]);
+    }
+
+    #[tokio::test]
+    async fn test_batch_query_merges_questions_into_single_call() {
+        use std::sync::atomic::Ordering;
+
+        let batch_json = r#"{"Answers": [{"id": 1, "Answer": ["光合作用"]}, {"id": 2, "Answer": ["苹果", "香蕉"]}, {"id": 3, "Answer": ["正确"]}]}"#;
+        let (endpoint, counter) = spawn_mock_ai_server(vec![
+            (200, openai_ok_body(batch_json)),
+        ])
+        .await;
+
+        let ai = TikuAi::new(&endpoint, "key", "model", "", 0, 2).with_batch_size(5);
+        let qs = vec![
+            BatchQuestion { title: "题1", q_type: "single", options: "A 光合作用\nB 呼吸作用" },
+            BatchQuestion { title: "题2", q_type: "multiple", options: "A 苹果\nB 香蕉\nC 石头" },
+            BatchQuestion { title: "题3", q_type: "judgement", options: "" },
+        ];
+        let answers = ai
+            .query_batch_with_feedback_checked(&qs, None, |_, _| true)
+            .await;
+
+        assert_eq!(
+            answers,
+            vec![
+                Some("光合作用".to_string()),
+                Some("苹果\n香蕉".to_string()),
+                Some("正确".to_string()),
+            ]
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_batch_query_partial_missing_retries_only_missing() {
+        use std::sync::atomic::Ordering;
+
+        let (endpoint, counter) = spawn_mock_ai_server(vec![
+            (200, openai_ok_body(r#"{"Answers": [{"id": 1, "Answer": ["光合作用"]}]}"#)),
+            (200, openai_ok_body(r#"{"Answer": ["正确"]}"#)),
+        ])
+        .await;
+
+        let ai = TikuAi::new(&endpoint, "key", "model", "", 0, 2).with_batch_size(5);
+        let qs = vec![
+            BatchQuestion { title: "题1", q_type: "single", options: "A 光合作用\nB 呼吸作用" },
+            BatchQuestion { title: "题2", q_type: "judgement", options: "" },
+        ];
+        let answers = ai
+            .query_batch_with_feedback_checked(&qs, None, |_, _| true)
+            .await;
+
+        assert_eq!(
+            answers,
+            vec![Some("光合作用".to_string()), Some("正确".to_string())]
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_batch_query_invalid_format_falls_back_to_single() {
+        use std::sync::atomic::Ordering;
+
+        let (endpoint, counter) = spawn_mock_ai_server(vec![
+            (200, openai_ok_body("不是合法JSON")),
+            (200, openai_ok_body(r#"{"Answer": ["光合作用"]}"#)),
+            (200, openai_ok_body(r#"{"Answer": ["正确"]}"#)),
+        ])
+        .await;
+
+        let ai = TikuAi::new(&endpoint, "key", "model", "", 0, 2).with_batch_size(5);
+        let qs = vec![
+            BatchQuestion { title: "题1", q_type: "single", options: "A 光合作用\nB 呼吸作用" },
+            BatchQuestion { title: "题2", q_type: "judgement", options: "" },
+        ];
+        let answers = ai
+            .query_batch_with_feedback_checked(&qs, None, |_, _| true)
+            .await;
+
+        assert_eq!(
+            answers,
+            vec![Some("光合作用".to_string()), Some("正确".to_string())]
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
     }
 }
