@@ -20,6 +20,41 @@ pub struct BatchQuestion<'a> {
     pub options: &'a str,
 }
 
+/// 运行控制信号（用于在 AI 重试间隙及时响应暂停/取消）
+#[derive(Clone, Copy)]
+pub struct RunControl<'a> {
+    pub is_running: &'a std::sync::atomic::AtomicBool,
+    pub is_paused: &'a std::sync::atomic::AtomicBool,
+}
+
+impl<'a> RunControl<'a> {
+    /// 若已暂停则等待恢复；返回 true 表示可继续执行，false 表示已取消
+    pub async fn wait_if_paused(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if !self.is_running.load(Ordering::SeqCst) {
+            return false;
+        }
+        while self.is_paused.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if !self.is_running.load(Ordering::SeqCst) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub(crate) fn preview_rejected_answer(answer: &str) -> String {
+    let single_line = answer.replace('\r', "\\r").replace('\n', "\\n");
+    let mut chars = single_line.chars();
+    let preview: String = chars.by_ref().take(60).collect();
+    if chars.next().is_some() {
+        format!("{}...", preview)
+    } else {
+        preview
+    }
+}
+
 pub(crate) const AI_BATCH_SYSTEM_PROMPT: &str = "请根据以下整道作业/测验中的全部题目依次作答，每道题均标明了题号(id)与题型，规则如下：\n\
 - 单选题：仅选择1个正确选项，输出该选项的具体内容（不要包含A/B/C/D字母前缀）\n\
 - 多选题：选择所有正确选项（通常两个或以上），输出各选项的具体内容（不要包含A/B/C/D字母前缀）\n\
@@ -445,6 +480,21 @@ impl TikuAi {
         &self,
         questions: &[BatchQuestion<'_>],
         feedback: Option<&[String]>,
+        validate: F,
+    ) -> Vec<Option<String>>
+    where
+        F: FnMut(usize, &str) -> bool,
+    {
+        self.query_batch_with_feedback_checked_with_control(questions, feedback, None, validate)
+            .await
+    }
+
+    /// 整题查询题目答案（支持响应任务暂停/取消信号）
+    pub async fn query_batch_with_feedback_checked_with_control<F>(
+        &self,
+        questions: &[BatchQuestion<'_>],
+        feedback: Option<&[String]>,
+        run_control: Option<RunControl<'_>>,
         mut validate: F,
     ) -> Vec<Option<String>>
     where
@@ -461,6 +511,12 @@ impl TikuAi {
         for attempt in 0..=self.retry_times {
             if pending.is_empty() {
                 break;
+            }
+            if let Some(ctrl) = run_control {
+                if !ctrl.wait_if_paused().await {
+                    tracing::info!("任务已取消，中止 AI 大模型整题查询/重试");
+                    break;
+                }
             }
 
             if attempt > 0 {
@@ -503,8 +559,10 @@ impl TikuAi {
                     }
                     if !answer.is_empty() {
                         tracing::warn!(
-                            "AI 大模型整题返回的答案类型与题目类型不符，已舍弃: {}",
-                            questions[orig_idx].title
+                            "AI 大模型整题返回的答案类型与题目类型不符，已舍弃 [{}]: {} (返回: {})",
+                            questions[orig_idx].q_type,
+                            questions[orig_idx].title,
+                            preview_rejected_answer(&answer)
                         );
                     }
                 }
@@ -1159,5 +1217,35 @@ mod tests {
 
         assert_eq!(answers, vec![None, None]);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_whole_work_query_stops_retrying_when_cancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (endpoint, counter) = spawn_mock_ai_server(vec![
+            (200, openai_ok_body("不是合法JSON")),
+            (200, openai_ok_body(r#"{"Answers": [{"id": 1, "Answer": ["光合作用"]}]}"#)),
+        ])
+        .await;
+
+        let is_running = AtomicBool::new(false);
+        let is_paused = AtomicBool::new(false);
+        let ctrl = RunControl {
+            is_running: &is_running,
+            is_paused: &is_paused,
+        };
+        let ai = TikuAi::new(&endpoint, "key", "model", "", 0, 5);
+        let qs = vec![BatchQuestion {
+            title: "题1",
+            q_type: "single",
+            options: "A 光合作用\nB 呼吸作用",
+        }];
+        let answers = ai
+            .query_batch_with_feedback_checked_with_control(&qs, None, Some(ctrl), |_, _| true)
+            .await;
+
+        assert_eq!(answers, vec![None]);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 }

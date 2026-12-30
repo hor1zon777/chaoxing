@@ -249,9 +249,17 @@ pub async fn study_work(
             })
             .collect();
 
+        if !tiku.wait_if_paused().await {
+            return Ok(StudyResult::Cancelled);
+        }
+
         let query_results = tiku
             .query_all_with_feedback(&batch_questions, feedback_history.as_deref())
             .await;
+
+        if !tiku.wait_if_paused().await {
+            return Ok(StudyResult::Cancelled);
+        }
 
         for (q, query_result) in questions_data.questions.iter().zip(query_results.iter()) {
             let q_type_str = question_type_to_str(&q.question_type);

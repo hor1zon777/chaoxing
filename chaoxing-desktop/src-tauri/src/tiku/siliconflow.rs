@@ -147,6 +147,21 @@ impl TikuSiliconFlow {
         &self,
         questions: &[super::ai::BatchQuestion<'_>],
         feedback: Option<&[String]>,
+        validate: F,
+    ) -> Vec<Option<String>>
+    where
+        F: FnMut(usize, &str) -> bool,
+    {
+        self.query_batch_with_feedback_checked_with_control(questions, feedback, None, validate)
+            .await
+    }
+
+    /// 整题查询题目答案（支持响应任务暂停/取消信号）
+    pub async fn query_batch_with_feedback_checked_with_control<F>(
+        &self,
+        questions: &[super::ai::BatchQuestion<'_>],
+        feedback: Option<&[String]>,
+        run_control: Option<super::ai::RunControl<'_>>,
         mut validate: F,
     ) -> Vec<Option<String>>
     where
@@ -163,6 +178,12 @@ impl TikuSiliconFlow {
         for attempt in 0..=self.retry_times {
             if pending.is_empty() {
                 break;
+            }
+            if let Some(ctrl) = run_control {
+                if !ctrl.wait_if_paused().await {
+                    tracing::info!("任务已取消，中止硅基流动大模型整题查询/重试");
+                    break;
+                }
             }
 
             if attempt > 0 {
@@ -209,8 +230,10 @@ impl TikuSiliconFlow {
                     }
                     if !answer.is_empty() {
                         tracing::warn!(
-                            "硅基流动大模型整题返回的答案类型与题目类型不符，已舍弃: {}",
-                            questions[orig_idx].title
+                            "硅基流动大模型整题返回的答案类型与题目类型不符，已舍弃 [{}]: {} (返回: {})",
+                            questions[orig_idx].q_type,
+                            questions[orig_idx].title,
+                            super::ai::preview_rejected_answer(&answer)
                         );
                     }
                 }

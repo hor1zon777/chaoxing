@@ -122,7 +122,8 @@ pub async fn start_course_tasks(
     ) = {
         let config = state.config.read().await;
         (
-            TikuManager::from_config(&config),
+            TikuManager::from_config(&config)
+                .with_run_control(state.is_running.clone(), state.is_paused.clone()),
             config.tasks_per_chapter.clamp(1, 8),
             config.chapters_per_course.clamp(1, 8),
             config.check_llm_connection,

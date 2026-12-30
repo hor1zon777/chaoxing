@@ -265,7 +265,7 @@ class Tiku(ABC):
             if answer:
                 answer = answer.strip()
                 logger.info(f"从{self.name}获取答案：{q_info['title']} -> {answer}")
-                if check_answer(answer, q_info['type'], self):
+                if check_answer(answer, q_info['type'], self, options=q_info.get('options')):
                     cache_dao.add_cache(q_info['title'], answer)
                     return answer
                 else:
@@ -325,7 +325,7 @@ class Tiku(ABC):
             if ans:
                 ans = ans.strip()
                 logger.info(f"从{self.name}获取答案：{q_info['title']} -> {ans}")
-                if check_answer(ans, q_info['type'], self):
+                if check_answer(ans, q_info['type'], self, options=q_info.get('options')):
                     cache_dao.add_cache(q_info['title'], ans)
                     results[idx] = ans
                 else:
@@ -514,7 +514,7 @@ class TikuFallback(Tiku):
                 continue
 
             # 若当前题库返回答案但类型不符，则继续回退。
-            if check_answer(answer, q_info['type'], provider):
+            if check_answer(answer, q_info['type'], provider, options=q_info.get('options')):
                 logger.info(f'{provider.name} 命中答案')
                 return answer
 
@@ -1312,6 +1312,11 @@ def _clean_ai_options(options: str) -> str:
     return '\n'.join(cleaned_options)
 
 
+def _preview_rejected_answer(answer: str, limit: int = 60) -> str:
+    single_line = str(answer).replace('\r', '\\r').replace('\n', '\\n')
+    return single_line if len(single_line) <= limit else single_line[:limit] + '...'
+
+
 def _format_batch_question_block(item_id: int, q_info: dict) -> str:
     q_type = q_info.get('type', '')
     label = _AI_TYPE_LABELS.get(q_type, '简答题')
@@ -1642,8 +1647,11 @@ class AI(Tiku):
 
             if not parsed:
                 continue
-            if q_type and not check_answer(parsed, q_type, self):
-                logger.warning(f"{self.name}返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}")
+            if q_type and not check_answer(parsed, q_type, self, options=q_info.get('options')):
+                logger.warning(
+                    f"{self.name}返回的答案类型与题目类型不符，已舍弃 [{q_type}]: {q_info.get('title', '')} "
+                    f"(返回: {_preview_rejected_answer(parsed)})"
+                )
                 continue
             return parsed
 
@@ -1688,9 +1696,10 @@ class AI(Tiku):
                 if not ans:
                     next_pending.append(batch_idx)
                     continue
-                if q_type and not check_answer(ans, q_type, self):
+                if q_type and not check_answer(ans, q_type, self, options=q_info.get('options')):
                     logger.warning(
-                        f"{self.name}整题返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}"
+                        f"{self.name}整题返回的答案类型与题目类型不符，已舍弃 [{q_type}]: {q_info.get('title', '')} "
+                        f"(返回: {_preview_rejected_answer(ans)})"
                     )
                     next_pending.append(batch_idx)
                     continue
@@ -1909,9 +1918,10 @@ class SiliconFlow(Tiku):
 
             if not answer:
                 continue
-            if q_type and not check_answer(answer, q_type, self):
+            if q_type and not check_answer(answer, q_type, self, options=q_info.get('options')):
                 logger.warning(
-                    f"{self.name}返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}"
+                    f"{self.name}返回的答案类型与题目类型不符，已舍弃 [{q_type}]: {q_info.get('title', '')} "
+                    f"(返回: {_preview_rejected_answer(answer)})"
                 )
                 continue
             return answer
@@ -1956,9 +1966,10 @@ class SiliconFlow(Tiku):
                 if not ans:
                     next_pending.append(batch_idx)
                     continue
-                if q_type and not check_answer(ans, q_type, self):
+                if q_type and not check_answer(ans, q_type, self, options=q_info.get('options')):
                     logger.warning(
-                        f"{self.name}整题返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}"
+                        f"{self.name}整题返回的答案类型与题目类型不符，已舍弃 [{q_type}]: {q_info.get('title', '')} "
+                        f"(返回: {_preview_rejected_answer(ans)})"
                     )
                     next_pending.append(batch_idx)
                     continue

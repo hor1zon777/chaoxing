@@ -14,7 +14,7 @@ pub mod yanxi;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 use tracing;
@@ -233,6 +233,8 @@ pub struct TikuManager {
     pub delay: f64,
     pub ai_retry_times: u32,
     skip_subsequent_works: AtomicBool,
+    is_running: Arc<AtomicBool>,
+    is_paused: Arc<AtomicBool>,
 }
 
 impl TikuManager {
@@ -300,7 +302,33 @@ impl TikuManager {
             delay: config.tiku_delay,
             ai_retry_times: config.ai_retry_times,
             skip_subsequent_works: AtomicBool::new(false),
+            is_running: Arc::new(AtomicBool::new(true)),
+            is_paused: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// 绑定任务运行/暂停控制信号（使 AI 重试循环与作业提交可即时响应暂停/取消）
+    pub fn with_run_control(
+        mut self,
+        is_running: Arc<AtomicBool>,
+        is_paused: Arc<AtomicBool>,
+    ) -> Self {
+        self.is_running = is_running;
+        self.is_paused = is_paused;
+        self
+    }
+
+    /// 返回当前运行控制句柄
+    pub fn run_control(&self) -> ai::RunControl<'_> {
+        ai::RunControl {
+            is_running: &self.is_running,
+            is_paused: &self.is_paused,
+        }
+    }
+
+    /// 若任务处于暂停状态则等待恢复；返回 true 表示可继续，false 表示已取消
+    pub async fn wait_if_paused(&self) -> bool {
+        self.run_control().wait_if_paused().await
     }
 
     /// 查询题目答案（带缓存 + 答案验证）
@@ -505,14 +533,20 @@ impl TikuManager {
                     let true_list = &self.true_list;
                     let false_list = &self.false_list;
                     let answers = t
-                        .query_batch_with_feedback_checked(&sub_questions, feedback, |pos, ans| {
-                            answer_check::check_answer(
-                                ans,
-                                sub_questions[pos].q_type,
-                                true_list,
-                                false_list,
-                            )
-                        })
+                        .query_batch_with_feedback_checked_with_control(
+                            &sub_questions,
+                            feedback,
+                            Some(self.run_control()),
+                            |pos, ans| {
+                                answer_check::check_answer_with_options(
+                                    ans,
+                                    sub_questions[pos].q_type,
+                                    sub_questions[pos].options,
+                                    true_list,
+                                    false_list,
+                                )
+                            },
+                        )
                         .await;
 
                     let mut next_pending = Vec::new();
@@ -548,14 +582,20 @@ impl TikuManager {
                     let true_list = &self.true_list;
                     let false_list = &self.false_list;
                     let answers = t
-                        .query_batch_with_feedback_checked(&sub_questions, feedback, |pos, ans| {
-                            answer_check::check_answer(
-                                ans,
-                                sub_questions[pos].q_type,
-                                true_list,
-                                false_list,
-                            )
-                        })
+                        .query_batch_with_feedback_checked_with_control(
+                            &sub_questions,
+                            feedback,
+                            Some(self.run_control()),
+                            |pos, ans| {
+                                answer_check::check_answer_with_options(
+                                    ans,
+                                    sub_questions[pos].q_type,
+                                    sub_questions[pos].options,
+                                    true_list,
+                                    false_list,
+                                )
+                            },
+                        )
                         .await;
 
                     let mut next_pending = Vec::new();
@@ -583,6 +623,10 @@ impl TikuManager {
                 _ => {
                     let mut next_pending = Vec::new();
                     for orig_idx in pending_indices {
+                        if !self.wait_if_paused().await {
+                            next_pending.push(orig_idx);
+                            continue;
+                        }
                         if self.delay > 0.0 {
                             tokio::time::sleep(std::time::Duration::from_secs_f64(self.delay))
                                 .await;
@@ -634,7 +678,9 @@ impl TikuManager {
             TikuProvider::Ai(t) => {
                 let ans = t
                     .query_with_feedback_checked(title, q_type, options, feedback, |a| {
-                        answer_check::check_answer(a, q_type, true_list, false_list)
+                        answer_check::check_answer_with_options(
+                            a, q_type, options, true_list, false_list,
+                        )
                     })
                     .await?;
                 tracing::info!("从{}获取答案: {} -> {}", provider.name(), title, ans);
@@ -643,7 +689,9 @@ impl TikuManager {
             TikuProvider::SiliconFlow(t) => {
                 let ans = t
                     .query_with_feedback_checked(title, q_type, options, feedback, |a| {
-                        answer_check::check_answer(a, q_type, true_list, false_list)
+                        answer_check::check_answer_with_options(
+                            a, q_type, options, true_list, false_list,
+                        )
                     })
                     .await?;
                 tracing::info!("从{}获取答案: {} -> {}", provider.name(), title, ans);
@@ -655,7 +703,9 @@ impl TikuManager {
                     .await?;
                 let answer = raw.trim().to_string();
                 tracing::info!("从{}获取答案: {} -> {}", provider.name(), title, answer);
-                if answer_check::check_answer(&answer, q_type, true_list, false_list) {
+                if answer_check::check_answer_with_options(
+                    &answer, q_type, options, true_list, false_list,
+                ) {
                     Some(answer)
                 } else {
                     tracing::info!(

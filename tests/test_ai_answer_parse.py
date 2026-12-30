@@ -405,6 +405,52 @@ class AIBatchQueryTest(unittest.TestCase):
         self.assertEqual(answers, ['光合作用', '正确', '合成有机物并释放氧气'])
         self.assertEqual(post_mock.call_count, 1)
 
+    def test_single_choice_with_punctuation_and_dunhao_is_not_rejected(self):
+        """单选题选项含逗号、顿号、空格、斜杠或精确命中选项的“正确/1”时不应被误判为多选/类型不符."""
+        questions = [
+            {
+                'type': 'single',
+                'title': '如不小心将额定电压为220/36伏的变压器接入220伏直流电源，则将发生什么现象？',
+                'options': 'A 正常工作\nB 一次绕组烧毁，二次侧无电压',
+            },
+            {
+                'type': 'single',
+                'title': '空载实验时将( )接在靠变压器绕组侧；短路实验时将( )接在靠变压器绕组侧。',
+                'options': 'A 电压表、电流表\nB 电流表、电压表',
+            },
+            {
+                'type': 'single',
+                'title': '测得的损耗主要为（ ）；短路实验测得损耗主要为（ ）。',
+                'options': 'A 铁耗、铜耗\nB 铜耗、铁耗',
+            },
+            {
+                'type': 'single',
+                'title': '某单选选项本身为数字 1 的题目',
+                'options': 'A 0\nB 1\nC 2',
+            },
+        ]
+        batch_reply = json.dumps({
+            'Answers': [
+                {'id': 1, 'Answer': ['一次绕组烧毁，二次侧无电压']},
+                {'id': 2, 'Answer': ['电压表、电流表']},
+                {'id': 3, 'Answer': ['铁耗、铜耗']},
+                {'id': 4, 'Answer': ['1']},
+            ]
+        }, ensure_ascii=False)
+        client = mock.MagicMock()
+        client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=batch_reply, reasoning_content=None))]
+        )
+        ai = _make_ai(retry_times=3)
+        with mock.patch('api.answer.OpenAI', return_value=client):
+            answers = ai._query_all(questions)
+
+        self.assertEqual(
+            answers,
+            ['一次绕组烧毁，二次侧无电压', '电压表、电流表', '铁耗、铜耗', '1'],
+        )
+        self.assertEqual(client.chat.completions.create.call_count, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

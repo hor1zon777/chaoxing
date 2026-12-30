@@ -48,32 +48,129 @@ pub fn check_answer(
     true_list: &[String],
     false_list: &[String],
 ) -> bool {
-    if answer.is_empty() {
+    let trimmed = answer.trim();
+    if trimmed.is_empty() {
         return false;
     }
     match q_type {
         "single" => {
-            check_single(answer) && check_judgement(answer, true_list, false_list) == -1
+            check_single(trimmed) && check_judgement(trimmed, true_list, false_list) == -1
         }
         "multiple" => {
-            check_multiple(answer) && check_judgement(answer, true_list, false_list) == -1
+            check_multiple(trimmed) && check_judgement(trimmed, true_list, false_list) == -1
         }
-        "completion" => check_completion(answer),
-        "judgement" => check_judgement(answer, true_list, false_list) != -1,
+        "completion" => check_completion(trimmed),
+        "judgement" => check_judgement(trimmed, true_list, false_list) != -1,
         // 未知类型不做匹配检查
         _ => true,
     }
 }
 
+/// 结合题目原始选项检查答案是否有效
+///
+/// 对于单选题，若模型返回的单行文本能直接精确匹配到题目 options 中的某一个选项
+/// （如选项本身就是“正确/错误”“1/0”或含“|/#”等符号），直接放行，避免误杀。
+pub fn check_answer_with_options(
+    answer: &str,
+    q_type: &str,
+    options: &str,
+    true_list: &[String],
+    false_list: &[String],
+) -> bool {
+    let trimmed = answer.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if q_type == "single" && matches_single_option(trimmed, options) {
+        return true;
+    }
+    check_answer(trimmed, q_type, true_list, false_list)
+}
+
+/// 剥离选项开头的大写字母编号前缀（如 "A. 内容" / "B 内容" / "C、内容"）
+fn strip_option_prefix(text: &str) -> &str {
+    let trimmed = text.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_uppercase() {
+        let rest = &trimmed[1..];
+        let first = rest.chars().next().unwrap_or(' ');
+        if first.is_whitespace() || matches!(first, '.' | '、' | ':' | '：' | ')' | '）') {
+            let after = rest
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '.' | '、' | ':' | '：' | ')' | '）')
+                })
+                .trim();
+            if !after.is_empty() {
+                return after;
+            }
+        }
+    }
+    trimmed
+}
+
+/// 判断单行答案是否精确匹配题目 options 中的某一个选项（文本或单字母编号）
+fn matches_single_option(answer: &str, options: &str) -> bool {
+    let ans = answer.trim();
+    if ans.is_empty() || ans.contains('\n') || ans.contains('\r') || options.trim().is_empty() {
+        return false;
+    }
+    let ans_lower = ans.to_lowercase();
+    let ans_stripped_lower = strip_option_prefix(ans).to_lowercase();
+    let single_letter = if ans.len() == 1 {
+        ans.chars().next().filter(|c| c.is_ascii_alphabetic())
+    } else {
+        None
+    };
+
+    for line in options.lines() {
+        let line_trimmed = line.trim();
+        if line_trimmed.is_empty() {
+            continue;
+        }
+        if let Some(letter) = single_letter {
+            if line_trimmed
+                .chars()
+                .next()
+                .is_some_and(|first| first.eq_ignore_ascii_case(&letter))
+            {
+                return true;
+            }
+        }
+        let opt_lower = line_trimmed.to_lowercase();
+        let opt_stripped_lower = strip_option_prefix(line_trimmed).to_lowercase();
+        if ans_lower == opt_lower
+            || ans_lower == opt_stripped_lower
+            || ans_stripped_lower == opt_stripped_lower
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// 检查单选题答案
 ///
 /// 对应 Python: check_single()
-/// 要求 cut 后恰好只有 1 个部分
+/// 单选选项内容本身常包含逗号、顿号、空格、斜杠、小数点、连字符等句内符号
+/// （如“一次绕组烧毁，二次侧无电压”“电压表、电流表”“铁耗，铜耗”“220/36V”），
+/// 不应据此判定为多选；仅在出现明确的多段答案分隔符时才判定为非单选。
 fn check_single(answer: &str) -> bool {
-    match cut(answer) {
-        Some(parts) if parts.len() == 1 => true,
-        _ => false,
+    let trimmed = answer.trim();
+    if trimmed.is_empty() {
+        return false;
     }
+    const STRONG_DELIMITERS: &[char] = &['\n', '\r', '\t', '|', '#'];
+    for sep in STRONG_DELIMITERS {
+        let parts = trimmed
+            .split(*sep)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .count();
+        if parts > 1 {
+            return false;
+        }
+    }
+    true
 }
 
 /// 检查多选题答案
@@ -307,6 +404,72 @@ mod tests {
             "single",
             &default_true_list(),
             &default_false_list()
+        ));
+    }
+
+    #[test]
+    fn test_check_single_allows_in_option_punctuation_and_spaces() {
+        let tl = default_true_list();
+        let fl = default_false_list();
+        for ans in [
+            "一次绕组烧毁，二次侧无电压",
+            "电压表、电流表",
+            "铁耗，铜耗",
+            "电压表 电流表",
+            "铁耗/铜耗",
+            "220/36伏",
+            "0.85",
+            "-90度",
+            "R1+R2",
+        ] {
+            assert!(
+                check_answer(ans, "single", &tl, &fl),
+                "单选题选项内含常见标点/空格不应被误判为多选: {}",
+                ans
+            );
+        }
+    }
+
+    #[test]
+    fn test_check_single_with_options_allows_exact_option_even_if_judgement_word_or_pipe() {
+        let tl = default_true_list();
+        let fl = default_false_list();
+        assert!(check_answer_with_options(
+            "正确",
+            "single",
+            "A 正确\nB 错误",
+            &tl,
+            &fl
+        ));
+        assert!(check_answer_with_options(
+            "1",
+            "single",
+            "A 0\nB 1\nC 2",
+            &tl,
+            &fl
+        ));
+        assert!(check_answer_with_options(
+            "a | b",
+            "single",
+            "A a | b\nB a & b",
+            &tl,
+            &fl
+        ));
+        // 选项里没有“正确”时，仍应拒绝误返回判断题关键词
+        assert!(!check_answer_with_options(
+            "正确",
+            "single",
+            "A 光合作用\nB 呼吸作用",
+            &tl,
+            &fl
+        ));
+        // 仍拒绝多行多选答案
+        assert!(!check_answer_with_options(
+            "光合作用\n呼吸作用",
+            "single",
+            "A 光合作用\nB 呼吸作用",
+            &tl,
+            &fl
         ));
     }
 
