@@ -234,7 +234,7 @@ pub async fn study_work(
             );
         }
 
-        // 批量搜题并匹配答案（AI 题库自动合并小题减少调用次数；重做轮携带错题反馈并跳过缓存）
+        // 批量搜题并匹配答案（AI 题库将整份作业所有题目一起提问；重做轮携带错题反馈并跳过缓存）
         let mut found_answers = 0u32;
         let mut answer_map: HashMap<String, String> = HashMap::new();
         let mut answer_source_map: HashMap<String, String> = HashMap::new();

@@ -1278,30 +1278,23 @@ def _parse_non_negative_int(raw, default: int) -> int:
         return default
 
 
-def _parse_positive_int(raw, default: int) -> int:
-    try:
-        return max(1, int(raw))
-    except (TypeError, ValueError):
-        return default
-
-
-AI_BATCHABLE_TYPES = ('single', 'multiple', 'judgement', 'completion')
-AI_DEFAULT_BATCH_SIZE = 5
-AI_MAX_BATCH_CHARS = 6000
 _AI_TYPE_LABELS = {
     'single': '单选题',
     'multiple': '多选题',
     'judgement': '判断题',
     'completion': '填空题',
+    'shortanswer': '简答题',
 }
 _AI_BATCH_SYSTEM_PROMPT = (
-    '请根据以下多道题目依次作答，每道题均标明了题号(id)与题型，规则如下：\n'
+    '请根据以下整道作业/测验中的全部题目依次作答，每道题均标明了题号(id)与题型，规则如下：\n'
     '- 单选题：仅选择1个正确选项，输出该选项的具体内容（不要包含A/B/C/D字母前缀）\n'
     '- 多选题：选择所有正确选项（通常两个或以上），输出各选项的具体内容（不要包含A/B/C/D字母前缀）\n'
     '- 判断题：只能回答"正确"或"错误"\n'
     '- 填空题：直接给出填空内容\n'
-    '请严格以JSON格式输出所有题目的答案，示例回答：'
-    '{"Answers": [{"id": 1, "Answer": ["正确选项内容"]}, {"id": 2, "Answer": ["选项1", "选项2"]}, {"id": 3, "Answer": ["正确"]}]}。'
+    '- 简答题：根据语境和相关知识直接给出准确完整的答案\n'
+    '请严格以JSON格式一次性输出所有题目的答案，示例回答：'
+    '{"Answers": [{"id": 1, "Answer": ["正确选项内容"]}, {"id": 2, "Answer": ["选项1", "选项2"]}, '
+    '{"id": 3, "Answer": ["正确"]}, {"id": 4, "Answer": ["填空或简答内容"]}]}。'
     '请确保包含全部题号且不要遗漏，除此之外不要输出任何多余的内容，也不要使用MD语法。'
     '如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料'
 )
@@ -1332,47 +1325,7 @@ def _format_batch_question_block(item_id: int, q_info: dict) -> str:
 
 def _build_batch_user_content(q_list: list[dict]) -> str:
     blocks = [_format_batch_question_block(idx, q) for idx, q in enumerate(q_list, start=1)]
-    return f'请依次回答以下 {len(q_list)} 道题目：\n\n' + '\n\n'.join(blocks)
-
-
-def _plan_ai_batches(
-    q_list: list[dict],
-    batch_size: int,
-    max_batch_chars: int = AI_MAX_BATCH_CHARS,
-) -> list[list[int]]:
-    """
-    将题目列表按是否可合并及批次上限切分为若干索引组。
-    - single/multiple/judgement/completion 小题可合并（受 batch_size 与字符上限约束）
-    - shortanswer/unknown 等非小题单独成组
-    - batch_size <= 1 时全部逐题独立成组
-    """
-    if batch_size <= 1:
-        return [[idx] for idx in range(len(q_list))]
-
-    batches: list[list[int]] = []
-    current_batch: list[int] = []
-    current_chars = 0
-    single_groups: list[list[int]] = []
-
-    for idx, q in enumerate(q_list):
-        if q.get('type', '') not in AI_BATCHABLE_TYPES:
-            single_groups.append([idx])
-            continue
-
-        item_chars = len(_format_batch_question_block(len(current_batch) + 1, q))
-        if current_batch and (len(current_batch) >= batch_size or current_chars + item_chars > max_batch_chars):
-            batches.append(current_batch)
-            current_batch = []
-            current_chars = 0
-
-        current_batch.append(idx)
-        current_chars += item_chars
-
-    if current_batch:
-        batches.append(current_batch)
-
-    batches.extend(single_groups)
-    return batches
+    return f'以下为整道作业/测验的全部 {len(q_list)} 道题目，请一次性依次作答：\n\n' + '\n\n'.join(blocks)
 
 
 def _normalize_batch_answer_value(raw_val) -> Optional[str]:
@@ -1446,6 +1399,13 @@ def _parse_batch_ai_response(answer_text: str, expected_count: int) -> Optional[
                 items = data[key]
                 break
         if items is None:
+            # 兼容仅含 1 题时返回 {"Answer": ["答案"]} / {"answer": "答案"}
+            if expected_count == 1:
+                for key in ('Answer', 'answer'):
+                    if key in data:
+                        ans = _normalize_batch_answer_value(data[key])
+                        if ans:
+                            return {1: ans}
             # 兼容 {"1": ["答案"], "2": ["正确"]} 映射格式
             mapped: dict[int, str] = {}
             for k, v in data.items():
@@ -1498,6 +1458,10 @@ def _parse_batch_ai_response(answer_text: str, expected_count: int) -> Optional[
         for idx, ans in enumerate(positional_fallback, start=1):
             if ans:
                 parsed[idx] = ans
+    elif expected_count == 1 and not parsed and items and all(not isinstance(e, dict) for e in items):
+        ans = _normalize_batch_answer_value(items)
+        if ans:
+            parsed[1] = ans
 
     return parsed
 
@@ -1525,7 +1489,6 @@ class AI(Tiku):
         self._lock = threading.Lock()
         self.work_feedback = None  # 章节检测错误反馈（重做时参考）
         self.retry_times = 3  # 未返回答案时的重试次数（不含首次请求）
-        self.batch_size = AI_DEFAULT_BATCH_SIZE  # 单次合并提问的小题数（1 表示逐题提问）
 
     def set_work_feedback(self, feedback) -> None:
         """
@@ -1622,7 +1585,7 @@ class AI(Tiku):
         with self._lock:
             return self._query_locked(q_info)
 
-    def _query_locked(self, q_info: dict, retry_times_override: Optional[int] = None):
+    def _query_locked(self, q_info: dict):
         client = self._build_client()
         # 去除选项字母，防止大模型直接输出字母而非内容
         options = _clean_ai_options(q_info.get('options', ''))
@@ -1654,10 +1617,7 @@ class AI(Tiku):
                 f"题目：{q_info['title']}"
             )
 
-        if retry_times_override is None:
-            retry_times = max(0, int(getattr(self, 'retry_times', 3)))
-        else:
-            retry_times = max(0, int(retry_times_override))
+        retry_times = max(0, int(getattr(self, 'retry_times', 3)))
         q_type = q_info.get('type', '')
         for attempt in range(retry_times + 1):
             if attempt > 0:
@@ -1690,8 +1650,8 @@ class AI(Tiku):
         return None
 
     def _query_batch_locked(self, batch_q_list: list[dict]) -> list[Optional[str]]:
-        if len(batch_q_list) <= 1:
-            return [self._query_locked(q) for q in batch_q_list]
+        if not batch_q_list:
+            return []
 
         client = self._build_client()
         retry_times = max(0, int(getattr(self, 'retry_times', 3)))
@@ -1702,18 +1662,9 @@ class AI(Tiku):
             if not pending:
                 break
 
-            if len(pending) == 1:
-                idx = pending[0]
-                remaining_retries = retry_times - attempt
-                logger.info(
-                    f"{self.name}对未命中的单道小题改用单题提问重试: {batch_q_list[idx].get('title', '')}"
-                )
-                batch_results[idx] = self._query_locked(batch_q_list[idx], retry_times_override=remaining_retries)
-                break
-
             if attempt > 0:
                 logger.warning(
-                    f"{self.name}批量提问尚有 {len(pending)} 道小题未返回有效答案，正在进行第 {attempt}/{retry_times} 次重试"
+                    f"{self.name}整题提问尚有 {len(pending)} 道题目未返回有效答案，正在进行第 {attempt}/{retry_times} 次重试"
                 )
 
             sub_q_list = [batch_q_list[i] for i in pending]
@@ -1727,17 +1678,7 @@ class AI(Tiku):
 
             parsed_map = _parse_batch_ai_response(answer_text, len(sub_q_list))
             if parsed_map is None:
-                if attempt < retry_times:
-                    remaining_retries = max(0, retry_times - attempt - 1)
-                    logger.warning(
-                        f"{self.name}批量响应格式异常，降级为逐题查询剩余 {len(pending)} 道小题"
-                    )
-                    for idx in pending:
-                        batch_results[idx] = self._query_locked(
-                            batch_q_list[idx],
-                            retry_times_override=remaining_retries,
-                        )
-                break
+                continue
 
             next_pending = []
             for local_id, batch_idx in enumerate(pending, start=1):
@@ -1749,68 +1690,30 @@ class AI(Tiku):
                     continue
                 if q_type and not check_answer(ans, q_type, self):
                     logger.warning(
-                        f"{self.name}批量返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}"
+                        f"{self.name}整题返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}"
                     )
                     next_pending.append(batch_idx)
                     continue
                 batch_results[batch_idx] = ans
-
-            if len(next_pending) == len(pending):
-                if attempt < retry_times:
-                    remaining_retries = max(0, retry_times - attempt - 1)
-                    logger.warning(
-                        f"{self.name}批量响应未匹配到有效答案，降级为逐题查询剩余 {len(pending)} 道小题"
-                    )
-                    for idx in pending:
-                        batch_results[idx] = self._query_locked(
-                            batch_q_list[idx],
-                            retry_times_override=remaining_retries,
-                        )
-                break
 
             pending = next_pending
 
         return batch_results
 
     def _query_all(self, q_list: list[dict], query_delay: float = 0.0) -> list[Optional[str]]:
-        batch_size = _parse_positive_int(getattr(self, 'batch_size', AI_DEFAULT_BATCH_SIZE), AI_DEFAULT_BATCH_SIZE)
-        if batch_size <= 1 or len(q_list) <= 1:
-            return super()._query_all(q_list, query_delay=query_delay)
+        if not q_list:
+            return []
 
-        results: list[Optional[str]] = [None] * len(q_list)
-        groups = _plan_ai_batches(q_list, batch_size)
-        batch_groups = [g for g in groups if len(g) > 1]
-        total_batches = len(batch_groups)
-        batch_seq = 0
+        if query_delay > 0:
+            time.sleep(query_delay)
 
-        for group in groups:
-            if query_delay > 0:
-                time.sleep(query_delay)
-            if len(group) == 1:
-                idx = group[0]
-                try:
-                    results[idx] = self._query(q_list[idx])
-                except Exception as e:
-                    logger.error(f"{self.name} 查询单个题目发生异常: {e}")
-                    results[idx] = None
-                continue
-
-            batch_seq += 1
-            logger.info(
-                f"{self.name} 正在合并批量查询 {len(group)} 道小题（第 {batch_seq}/{total_batches} 批）"
-            )
-            sub_q_list = [q_list[i] for i in group]
-            try:
-                with self._lock:
-                    sub_results = self._query_batch_locked(sub_q_list)
-            except Exception as e:
-                logger.error(f"{self.name} 批量查询发生异常: {e}")
-                sub_results = [None] * len(group)
-
-            for idx, ans in zip(group, sub_results):
-                results[idx] = ans
-
-        return results
+        logger.info(f"{self.name} 正在整题提问，共 {len(q_list)} 道题目")
+        try:
+            with self._lock:
+                return self._query_batch_locked(q_list)
+        except Exception as e:
+            logger.error(f"{self.name} 整题提问发生异常: {e}")
+            return [None] * len(q_list)
 
     def _init_tiku(self):
         self.endpoint = self._conf['endpoint']
@@ -1819,10 +1722,6 @@ class AI(Tiku):
         self.http_proxy = self._conf['http_proxy']
         self.min_interval_seconds = int(self._conf['min_interval_seconds'])
         self.retry_times = _parse_non_negative_int(self._conf.get('ai_retry_times', 3), 3)
-        self.batch_size = _parse_positive_int(
-            self._conf.get('ai_batch_size', AI_DEFAULT_BATCH_SIZE),
-            AI_DEFAULT_BATCH_SIZE,
-        )
 
     def check_llm_connection(self) -> bool:
         """
@@ -1879,7 +1778,6 @@ class SiliconFlow(Tiku):
         self._lock = threading.Lock()
         self.work_feedback = None
         self.retry_times = 3
-        self.batch_size = AI_DEFAULT_BATCH_SIZE
 
     def set_work_feedback(self, feedback) -> None:
         self.work_feedback = feedback
@@ -1969,7 +1867,7 @@ class SiliconFlow(Tiku):
         with self._lock:
             return self._query_locked(q_info)
 
-    def _query_locked(self, q_info: dict, retry_times_override: Optional[int] = None):
+    def _query_locked(self, q_info: dict):
         # 构造系统提示词
         system_prompt = ""
         if q_info['type'] == "single":
@@ -1988,10 +1886,7 @@ class SiliconFlow(Tiku):
             f"题目：{q_info['title']}\n选项：{q_info.get('options', '')}"
         )
 
-        if retry_times_override is None:
-            retry_times = max(0, int(getattr(self, 'retry_times', 3)))
-        else:
-            retry_times = max(0, int(retry_times_override))
+        retry_times = max(0, int(getattr(self, 'retry_times', 3)))
         q_type = q_info.get('type', '')
         for attempt in range(retry_times + 1):
             if attempt > 0:
@@ -2024,8 +1919,8 @@ class SiliconFlow(Tiku):
         return None
 
     def _query_batch_locked(self, batch_q_list: list[dict]) -> list[Optional[str]]:
-        if len(batch_q_list) <= 1:
-            return [self._query_locked(q) for q in batch_q_list]
+        if not batch_q_list:
+            return []
 
         retry_times = max(0, int(getattr(self, 'retry_times', 3)))
         batch_results: list[Optional[str]] = [None] * len(batch_q_list)
@@ -2035,18 +1930,9 @@ class SiliconFlow(Tiku):
             if not pending:
                 break
 
-            if len(pending) == 1:
-                idx = pending[0]
-                remaining_retries = retry_times - attempt
-                logger.info(
-                    f"{self.name}对未命中的单道小题改用单题提问重试: {batch_q_list[idx].get('title', '')}"
-                )
-                batch_results[idx] = self._query_locked(batch_q_list[idx], retry_times_override=remaining_retries)
-                break
-
             if attempt > 0:
                 logger.warning(
-                    f"{self.name}批量提问尚有 {len(pending)} 道小题未返回有效答案，正在进行第 {attempt}/{retry_times} 次重试"
+                    f"{self.name}整题提问尚有 {len(pending)} 道题目未返回有效答案，正在进行第 {attempt}/{retry_times} 次重试"
                 )
 
             sub_q_list = [batch_q_list[i] for i in pending]
@@ -2054,23 +1940,13 @@ class SiliconFlow(Tiku):
                 _AI_BATCH_SYSTEM_PROMPT,
                 _build_batch_user_content(sub_q_list),
             )
-            content = self._request_completion_text(messages, timeout=120)
+            content = self._request_completion_text(messages, timeout=180)
             if content is None:
                 continue
 
             parsed_map = _parse_batch_ai_response(content, len(sub_q_list))
             if parsed_map is None:
-                if attempt < retry_times:
-                    remaining_retries = max(0, retry_times - attempt - 1)
-                    logger.warning(
-                        f"{self.name}批量响应格式异常，降级为逐题查询剩余 {len(pending)} 道小题"
-                    )
-                    for idx in pending:
-                        batch_results[idx] = self._query_locked(
-                            batch_q_list[idx],
-                            retry_times_override=remaining_retries,
-                        )
-                break
+                continue
 
             next_pending = []
             for local_id, batch_idx in enumerate(pending, start=1):
@@ -2082,68 +1958,30 @@ class SiliconFlow(Tiku):
                     continue
                 if q_type and not check_answer(ans, q_type, self):
                     logger.warning(
-                        f"{self.name}批量返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}"
+                        f"{self.name}整题返回的答案类型与题目类型不符，已舍弃: {q_info.get('title', '')}"
                     )
                     next_pending.append(batch_idx)
                     continue
                 batch_results[batch_idx] = ans
-
-            if len(next_pending) == len(pending):
-                if attempt < retry_times:
-                    remaining_retries = max(0, retry_times - attempt - 1)
-                    logger.warning(
-                        f"{self.name}批量响应未匹配到有效答案，降级为逐题查询剩余 {len(pending)} 道小题"
-                    )
-                    for idx in pending:
-                        batch_results[idx] = self._query_locked(
-                            batch_q_list[idx],
-                            retry_times_override=remaining_retries,
-                        )
-                break
 
             pending = next_pending
 
         return batch_results
 
     def _query_all(self, q_list: list[dict], query_delay: float = 0.0) -> list[Optional[str]]:
-        batch_size = _parse_positive_int(getattr(self, 'batch_size', AI_DEFAULT_BATCH_SIZE), AI_DEFAULT_BATCH_SIZE)
-        if batch_size <= 1 or len(q_list) <= 1:
-            return super()._query_all(q_list, query_delay=query_delay)
+        if not q_list:
+            return []
 
-        results: list[Optional[str]] = [None] * len(q_list)
-        groups = _plan_ai_batches(q_list, batch_size)
-        batch_groups = [g for g in groups if len(g) > 1]
-        total_batches = len(batch_groups)
-        batch_seq = 0
+        if query_delay > 0:
+            time.sleep(query_delay)
 
-        for group in groups:
-            if query_delay > 0:
-                time.sleep(query_delay)
-            if len(group) == 1:
-                idx = group[0]
-                try:
-                    results[idx] = self._query(q_list[idx])
-                except Exception as e:
-                    logger.error(f"{self.name} 查询单个题目发生异常: {e}")
-                    results[idx] = None
-                continue
-
-            batch_seq += 1
-            logger.info(
-                f"{self.name} 正在合并批量查询 {len(group)} 道小题（第 {batch_seq}/{total_batches} 批）"
-            )
-            sub_q_list = [q_list[i] for i in group]
-            try:
-                with self._lock:
-                    sub_results = self._query_batch_locked(sub_q_list)
-            except Exception as e:
-                logger.error(f"{self.name} 批量查询发生异常: {e}")
-                sub_results = [None] * len(group)
-
-            for idx, ans in zip(group, sub_results):
-                results[idx] = ans
-
-        return results
+        logger.info(f"{self.name} 正在整题提问，共 {len(q_list)} 道题目")
+        try:
+            with self._lock:
+                return self._query_batch_locked(q_list)
+        except Exception as e:
+            logger.error(f"{self.name} 整题提问发生异常: {e}")
+            return [None] * len(q_list)
 
     def _init_tiku(self):
         # 从配置文件读取参数
@@ -2154,10 +1992,6 @@ class SiliconFlow(Tiku):
 
         self.min_interval = int(self._conf.get('min_interval_seconds', 3))
         self.retry_times = _parse_non_negative_int(self._conf.get('ai_retry_times', 3), 3)
-        self.batch_size = _parse_positive_int(
-            self._conf.get('ai_batch_size', AI_DEFAULT_BATCH_SIZE),
-            AI_DEFAULT_BATCH_SIZE,
-        )
 
     def check_llm_connection(self) -> bool:
         """

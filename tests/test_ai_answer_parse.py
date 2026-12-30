@@ -9,7 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from api.answer import AI, SiliconFlow, message_answer_text, _parse_batch_ai_response, _plan_ai_batches  # noqa: E402
+from api.answer import AI, SiliconFlow, message_answer_text, _parse_batch_ai_response  # noqa: E402
 
 ANSWER_JSON = json.dumps({"Answer": ["光合作用"]}, ensure_ascii=False)
 
@@ -31,31 +31,35 @@ class MessageAnswerTextTest(unittest.TestCase):
         self.assertEqual(message_answer_text(SimpleNamespace()), '')
 
 
-def _make_ai(retry_times='0', batch_size='5'):
+def _make_ai(retry_times='0', extra_conf=None):
     ai = AI()
-    ai.config_set({
+    conf = {
         'endpoint': 'http://127.0.0.1:9/v1',
         'key': 'test-key',
         'model': 'test-model',
         'http_proxy': '',
         'min_interval_seconds': '0',
         'ai_retry_times': str(retry_times),
-        'ai_batch_size': str(batch_size),
-    })
+    }
+    if extra_conf:
+        conf.update(extra_conf)
+    ai.config_set(conf)
     ai._init_tiku()
     return ai
 
 
-def _make_siliconflow(retry_times='0', batch_size='5'):
+def _make_siliconflow(retry_times='0', extra_conf=None):
     sf = SiliconFlow()
-    sf.config_set({
+    conf = {
         'siliconflow_endpoint': 'http://127.0.0.1:9/v1/chat/completions',
         'siliconflow_key': 'test-key',
         'siliconflow_model': 'test-model',
         'min_interval_seconds': '0',
         'ai_retry_times': str(retry_times),
-        'ai_batch_size': str(batch_size),
-    })
+    }
+    if extra_conf:
+        conf.update(extra_conf)
+    sf.config_set(conf)
     sf._init_tiku()
     return sf
 
@@ -200,80 +204,74 @@ class AIBatchQueryTest(unittest.TestCase):
         {'type': 'multiple', 'title': '以下属于水果的是?', 'options': 'A 苹果\nB 香蕉\nC 石头'},
         {'type': 'judgement', 'title': '地球是圆的。', 'options': ''},
         {'type': 'completion', 'title': '水的化学式是___。', 'options': ''},
+        {'type': 'shortanswer', 'title': '请简述光合作用的意义。', 'options': ''},
     ]
 
-    def test_batch_merges_mixed_objective_questions_into_single_call(self):
-        """单选/多选/判断/填空 4 道小题合并为 1 次 API 调用，减少调用次数."""
+    def test_whole_work_merges_all_types_and_large_count_into_single_call(self):
+        """整道大题（含单选/多选/判断/填空/简答/其他、超过 5 题及超长题干）合并为 1 次 API 调用，不拆小题."""
+        long_title = '超长背景材料：' + ('测试内容' * 2000)
+        questions = [
+            {'type': 'single', 'title': long_title, 'options': 'A 光合作用\nB 呼吸作用'},
+            self.QUESTIONS[1],
+            self.QUESTIONS[2],
+            self.QUESTIONS[3],
+            self.QUESTIONS[4],
+            {'type': 'single', 'title': '第6题', 'options': 'A 选项1\nB 选项2'},
+            {'type': 'unknown', 'title': '第7题其他类型', 'options': ''},
+        ]
         batch_reply = json.dumps({
             'Answers': [
                 {'id': 1, 'Answer': ['光合作用']},
                 {'id': 2, 'Answer': ['苹果', '香蕉']},
                 {'id': 3, 'Answer': ['正确']},
                 {'id': 4, 'Answer': ['H2O']},
+                {'id': 5, 'Answer': ['合成有机物并释放氧气']},
+                {'id': 6, 'Answer': ['选项2']},
+                {'id': 7, 'Answer': ['其他答案']},
             ]
         }, ensure_ascii=False)
         client = mock.MagicMock()
         client.chat.completions.create.return_value = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content=batch_reply, reasoning_content=None))]
         )
-        ai = _make_ai(retry_times=2, batch_size=5)
-        with mock.patch('api.answer.OpenAI', return_value=client):
-            answers = ai._query_all(self.QUESTIONS)
-
-        self.assertEqual(answers, ['光合作用', '苹果\n香蕉', '正确', 'H2O'])
-        self.assertEqual(client.chat.completions.create.call_count, 1)
-
-    def test_batch_splits_by_batch_size_and_keeps_shortanswer_separate(self):
-        """超过 batch_size 自动分批，简答题单独提问，且结果按原顺序准确回填."""
-        questions = [
-            {'type': 'single', 'title': '题1', 'options': 'A 选项1\nB 选项2'},
-            {'type': 'shortanswer', 'title': '简答题', 'options': ''},
-            {'type': 'judgement', 'title': '题2', 'options': ''},
-            {'type': 'completion', 'title': '题3', 'options': ''},
-        ]
-        groups = _plan_ai_batches(questions, batch_size=2)
-        self.assertEqual(groups, [[0, 2], [3], [1]])
-
-        client = mock.MagicMock()
-        client.chat.completions.create.side_effect = [
-            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
-                content=json.dumps({'Answers': [{'id': 1, 'Answer': ['选项1']}, {'id': 2, 'Answer': ['正确']}]}, ensure_ascii=False),
-                reasoning_content=None,
-            ))]),
-            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
-                content=json.dumps({'Answer': ['答案3']}, ensure_ascii=False),
-                reasoning_content=None,
-            ))]),
-            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
-                content=json.dumps({'Answer': ['简答内容']}, ensure_ascii=False),
-                reasoning_content=None,
-            ))]),
-        ]
-        ai = _make_ai(retry_times=1, batch_size=2)
+        ai = _make_ai(retry_times=2)
         with mock.patch('api.answer.OpenAI', return_value=client):
             answers = ai._query_all(questions)
 
-        self.assertEqual(answers, ['选项1', '简答内容', '正确', '答案3'])
-        self.assertEqual(client.chat.completions.create.call_count, 3)
+        self.assertEqual(
+            answers,
+            ['光合作用', '苹果\n香蕉', '正确', 'H2O', '合成有机物并释放氧气', '选项2', '其他答案'],
+        )
+        self.assertEqual(client.chat.completions.create.call_count, 1)
+        sent_messages = client.chat.completions.create.call_args.kwargs['messages']
+        self.assertIn('简答题', sent_messages[0]['content'])
+        self.assertIn('【第7题】', sent_messages[-1]['content'])
 
-    def test_batch_size_one_falls_back_to_single_queries(self):
+    def test_legacy_ai_batch_size_config_still_asks_whole_work_in_single_call(self):
+        """旧配置中残留 ai_batch_size=1 也不会拆分为逐题提问."""
+        batch_reply = json.dumps({
+            'Answers': [
+                {'id': 1, 'Answer': ['光合作用']},
+                {'id': 2, 'Answer': ['正确']},
+                {'id': 3, 'Answer': ['简答内容']},
+            ]
+        }, ensure_ascii=False)
         client = mock.MagicMock()
-        client.chat.completions.create.side_effect = [
-            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps({'Answer': ['光合作用']}, ensure_ascii=False), reasoning_content=None))]),
-            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps({'Answer': ['正确']}, ensure_ascii=False), reasoning_content=None))]),
-        ]
-        ai = _make_ai(retry_times=1, batch_size=1)
+        client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=batch_reply, reasoning_content=None))]
+        )
+        ai = _make_ai(retry_times=1, extra_conf={'ai_batch_size': '1'})
         with mock.patch('api.answer.OpenAI', return_value=client):
-            answers = ai._query_all([self.QUESTIONS[0], self.QUESTIONS[2]])
+            answers = ai._query_all([self.QUESTIONS[0], self.QUESTIONS[2], self.QUESTIONS[4]])
 
-        self.assertEqual(answers, ['光合作用', '正确'])
-        self.assertEqual(client.chat.completions.create.call_count, 2)
+        self.assertEqual(answers, ['光合作用', '正确', '简答内容'])
+        self.assertEqual(client.chat.completions.create.call_count, 1)
 
-    def test_partial_missing_answer_only_retries_missing_question(self):
-        """批量响应漏答 1 题时，保留已成功题目，仅对漏掉的那 1 题单独重试."""
+    def test_partial_missing_answer_retries_remaining_in_single_call(self):
+        """整题响应漏答多题时，保留已成功题目，剩余未命中题目合并为 1 次重试，不逐题拆分."""
         client = mock.MagicMock()
         client.chat.completions.create.side_effect = [
-            # 首次批量：漏掉第 3 题
+            # 首次整题提问：命中第 1、2 题，漏掉第 3、4 题
             SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
                 content=json.dumps({'Answers': [
                     {'id': 1, 'Answer': ['光合作用']},
@@ -281,21 +279,24 @@ class AIBatchQueryTest(unittest.TestCase):
                 ]}, ensure_ascii=False),
                 reasoning_content=None,
             ))]),
-            # 第二次：只单题补问第 3 题
+            # 第二次：剩余 2 题一起重试
             SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
-                content=json.dumps({'Answer': ['正确']}, ensure_ascii=False),
+                content=json.dumps({'Answers': [
+                    {'id': 1, 'Answer': ['正确']},
+                    {'id': 2, 'Answer': ['合成有机物并释放氧气']},
+                ]}, ensure_ascii=False),
                 reasoning_content=None,
             ))]),
         ]
-        ai = _make_ai(retry_times=2, batch_size=5)
+        ai = _make_ai(retry_times=2)
         with mock.patch('api.answer.OpenAI', return_value=client):
-            answers = ai._query_all(self.QUESTIONS[:3])
+            answers = ai._query_all([self.QUESTIONS[0], self.QUESTIONS[1], self.QUESTIONS[2], self.QUESTIONS[4]])
 
-        self.assertEqual(answers, ['光合作用', '苹果\n香蕉', '正确'])
+        self.assertEqual(answers, ['光合作用', '苹果\n香蕉', '正确', '合成有机物并释放氧气'])
         self.assertEqual(client.chat.completions.create.call_count, 2)
 
-    def test_unparsable_batch_response_falls_back_to_single_queries_without_logging_raw(self):
-        """弱模型输出非批量 JSON 时自动降级逐题查询，且日志不打印原文."""
+    def test_unparsable_batch_response_retries_whole_without_splitting_or_logging_raw(self):
+        """模型输出非 JSON 时整题重试而非拆成逐题查询，且日志不打印原文."""
         client = mock.MagicMock()
         client.chat.completions.create.side_effect = [
             SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
@@ -303,32 +304,71 @@ class AIBatchQueryTest(unittest.TestCase):
                 reasoning_content=None,
             ))]),
             SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
-                content=json.dumps({'Answer': ['光合作用']}, ensure_ascii=False),
-                reasoning_content=None,
-            ))]),
-            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
-                content=json.dumps({'Answer': ['正确']}, ensure_ascii=False),
+                content=json.dumps({'Answers': [
+                    {'id': 1, 'Answer': ['光合作用']},
+                    {'id': 2, 'Answer': ['正确']},
+                    {'id': 3, 'Answer': ['简答内容']},
+                ]}, ensure_ascii=False),
                 reasoning_content=None,
             ))]),
         ]
-        ai = _make_ai(retry_times=2, batch_size=5)
+        ai = _make_ai(retry_times=2)
         with mock.patch('api.answer.OpenAI', return_value=client), \
              mock.patch('api.answer.logger') as fake_logger:
-            answers = ai._query_all([self.QUESTIONS[0], self.QUESTIONS[2]])
+            answers = ai._query_all([self.QUESTIONS[0], self.QUESTIONS[2], self.QUESTIONS[4]])
 
-        self.assertEqual(answers, ['光合作用', '正确'])
-        self.assertEqual(client.chat.completions.create.call_count, 3)
+        self.assertEqual(answers, ['光合作用', '正确', '简答内容'])
+        self.assertEqual(client.chat.completions.create.call_count, 2)
         logged = ' '.join(
             str(arg) for call in fake_logger.error.call_args_list for arg in call.args
         )
         self.assertNotIn('李四', logged)
+
+    def test_zero_matched_answers_retries_whole_without_splitting(self):
+        """返回空 Answers 时整题重试，不降级逐题提问."""
+        client = mock.MagicMock()
+        client.chat.completions.create.side_effect = [
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+                content='{"Answers": []}',
+                reasoning_content=None,
+            ))]),
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+                content=json.dumps({'Answers': [
+                    {'id': 1, 'Answer': ['光合作用']},
+                    {'id': 2, 'Answer': ['正确']},
+                ]}, ensure_ascii=False),
+                reasoning_content=None,
+            ))]),
+        ]
+        ai = _make_ai(retry_times=2)
+        with mock.patch('api.answer.OpenAI', return_value=client):
+            answers = ai._query_all([self.QUESTIONS[0], self.QUESTIONS[2]])
+
+        self.assertEqual(answers, ['光合作用', '正确'])
+        self.assertEqual(client.chat.completions.create.call_count, 2)
+
+    def test_single_question_work_accepts_single_answer_format(self):
+        """整份作业只有 1 题时兼容单题 {"Answer": [...]} 输出格式."""
+        client = mock.MagicMock()
+        client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(
+                content=json.dumps({'Answer': ['光合作用']}, ensure_ascii=False),
+                reasoning_content=None,
+            ))]
+        )
+        ai = _make_ai(retry_times=1)
+        with mock.patch('api.answer.OpenAI', return_value=client):
+            answers = ai._query_all([self.QUESTIONS[0]])
+
+        self.assertEqual(answers, ['光合作用'])
+        self.assertEqual(client.chat.completions.create.call_count, 1)
 
     def test_batch_retry_zero_does_not_retry(self):
         client = mock.MagicMock()
         client.chat.completions.create.return_value = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content='无效输出', reasoning_content=None))]
         )
-        ai = _make_ai(retry_times=0, batch_size=5)
+        ai = _make_ai(retry_times=0)
         with mock.patch('api.answer.OpenAI', return_value=client):
             answers = ai._query_all([self.QUESTIONS[0], self.QUESTIONS[2]])
 
@@ -341,12 +381,16 @@ class AIBatchQueryTest(unittest.TestCase):
         self.assertEqual(_parse_batch_ai_response(raw, 2), {1: '选项A', 2: '正确'})
         # 顶层映射格式
         self.assertEqual(_parse_batch_ai_response('{"1": ["选项A"], "2": "错误"}', 2), {1: '选项A', 2: '错误'})
+        # 单题简写格式
+        self.assertEqual(_parse_batch_ai_response('{"Answer": ["光合作用"]}', 1), {1: '光合作用'})
+        self.assertEqual(_parse_batch_ai_response('{"Answers": ["苹果", "香蕉"]}', 1), {1: '苹果\n香蕉'})
 
-    def test_siliconflow_batch_merges_questions(self):
+    def test_siliconflow_whole_work_merges_all_types(self):
         batch_reply = json.dumps({
             'Answers': [
                 {'id': 1, 'Answer': ['光合作用']},
                 {'id': 2, 'Answer': ['正确']},
+                {'id': 3, 'Answer': ['合成有机物并释放氧气']},
             ]
         }, ensure_ascii=False)
         fake_resp = SimpleNamespace(
@@ -354,11 +398,11 @@ class AIBatchQueryTest(unittest.TestCase):
             text='',
             json=lambda: {'choices': [{'message': {'content': batch_reply}}]},
         )
-        sf = _make_siliconflow(retry_times=1, batch_size=5)
+        sf = _make_siliconflow(retry_times=1)
         with mock.patch('api.answer.requests.post', return_value=fake_resp) as post_mock:
-            answers = sf._query_all([self.QUESTIONS[0], self.QUESTIONS[2]])
+            answers = sf._query_all([self.QUESTIONS[0], self.QUESTIONS[2], self.QUESTIONS[4]])
 
-        self.assertEqual(answers, ['光合作用', '正确'])
+        self.assertEqual(answers, ['光合作用', '正确', '合成有机物并释放氧气'])
         self.assertEqual(post_mock.call_count, 1)
 
 

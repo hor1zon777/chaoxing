@@ -357,16 +357,9 @@ export function SettingsPage() {
                     <Form.Item
                       label="未返回答案重试次数"
                       name="aiRetryTimes"
-                      tooltip="AI 大模型未返回有效答案时的重试次数（不含首次请求，0 表示不重试）。重试全部失败后该题将使用随机答案，本作业剩余题目仍继续尝试 AI，本作业结束后本次运行后续所有作业任务将被跳过。"
+                      tooltip="AI 大模型整题提问未返回有效答案时的重试次数（不含首次请求，0 表示不重试）。重试全部失败后未命中题目将使用随机答案，本作业结束后本次运行后续所有作业任务将被跳过。"
                     >
                       <InputNumber min={0} max={10} style={{ width: "100%" }} />
-                    </Form.Item>
-                    <Form.Item
-                      label="单次合并提问数"
-                      name="aiBatchSize"
-                      tooltip="将单选、多选、判断、填空等小题合并为一次大模型请求以减少 API 调用次数（默认 5；设为 1 表示逐题单独提问；若批量输出格式异常会自动降级为逐题重试）。"
-                    >
-                      <InputNumber min={1} max={20} style={{ width: "100%" }} />
                     </Form.Item>
                     <Form.Item label="启动时检查 LLM 连接" name="checkLlmConnection" valuePropName="checked">
                       <Switch />

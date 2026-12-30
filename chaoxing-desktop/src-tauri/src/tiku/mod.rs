@@ -188,17 +188,14 @@ fn build_single_provider(name: &str, config: &AppConfig) -> TikuProvider {
                     config.ai_endpoint.trim(),
                     config.ai_model.trim()
                 );
-                TikuProvider::Ai(
-                    ai::TikuAi::new(
-                        &config.ai_endpoint,
-                        &config.ai_key,
-                        &config.ai_model,
-                        &config.ai_proxy,
-                        config.ai_min_interval,
-                        config.ai_retry_times,
-                    )
-                    .with_batch_size(config.ai_batch_size),
-                )
+                TikuProvider::Ai(ai::TikuAi::new(
+                    &config.ai_endpoint,
+                    &config.ai_key,
+                    &config.ai_model,
+                    &config.ai_proxy,
+                    config.ai_min_interval,
+                    config.ai_retry_times,
+                ))
             }
         }
         "siliconflow" => {
@@ -206,16 +203,13 @@ fn build_single_provider(name: &str, config: &AppConfig) -> TikuProvider {
                 tracing::error!("SiliconFlow 题库配置不完整，请填写 Key");
                 TikuProvider::Disabled
             } else {
-                TikuProvider::SiliconFlow(
-                    siliconflow::TikuSiliconFlow::new(
-                        &config.siliconflow_endpoint,
-                        &config.siliconflow_key,
-                        &config.siliconflow_model,
-                        config.ai_min_interval,
-                        config.ai_retry_times,
-                    )
-                    .with_batch_size(config.ai_batch_size),
-                )
+                TikuProvider::SiliconFlow(siliconflow::TikuSiliconFlow::new(
+                    &config.siliconflow_endpoint,
+                    &config.siliconflow_key,
+                    &config.siliconflow_model,
+                    config.ai_min_interval,
+                    config.ai_retry_times,
+                ))
             }
         }
         other => {
@@ -390,7 +384,7 @@ impl TikuManager {
         }
     }
 
-    /// 批量查询题目答案（带缓存、答案校验与 AI 小题合并提问）
+    /// 批量查询题目答案（带缓存、答案校验与 AI 整题一起提问）
     ///
     /// 对应 Python Tiku.query_all() + TikuFallback._query_all()
     pub async fn query_all_with_feedback(
@@ -875,18 +869,10 @@ mod tests {
     }
 
     #[test]
-    fn test_from_config_injects_ai_batch_size() {
-        let config = AppConfig {
-            tiku_provider: "AI".to_string(),
-            ai_endpoint: "https://example.com/v1".to_string(),
-            ai_key: "sk-test".to_string(),
-            ai_batch_size: 8,
-            ..Default::default()
-        };
+    fn test_app_config_ignores_legacy_ai_batch_size() {
+        let json = r#"{"tikuProvider":"AI","aiEndpoint":"https://example.com/v1","aiKey":"sk-test","aiBatchSize":5}"#;
+        let config: AppConfig = serde_json::from_str(json).expect("should ignore legacy aiBatchSize");
         let manager = TikuManager::from_config(&config);
-        match &manager.provider {
-            TikuProvider::Ai(ai) => assert_eq!(ai.batch_size(), 8),
-            _ => panic!("expected TikuProvider::Ai"),
-        }
+        assert!(manager.is_ai_provider());
     }
 }

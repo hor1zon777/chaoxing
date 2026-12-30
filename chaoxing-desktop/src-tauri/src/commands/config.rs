@@ -170,11 +170,6 @@ pub async fn import_ini(
             config.ai_retry_times = parsed;
         }
     }
-    if let Some(v) = ini.get("tiku", "ai_batch_size") {
-        if let Ok(parsed) = v.parse::<u32>() {
-            config.ai_batch_size = parsed.clamp(1, 20);
-        }
-    }
     if let Some(v) = ini.get("tiku", "siliconflow_key") {
         config.siliconflow_key = v;
     }

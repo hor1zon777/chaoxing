@@ -55,12 +55,9 @@ pub struct AppConfig {
     pub ai_proxy: String,
     #[serde(default = "default_ai_interval")]
     pub ai_min_interval: u32,
-    /// AI 大模型未返回答案时的重试次数（不含首次请求，默认 3，0 表示不重试）
+    /// AI 大模型整题提问未返回答案时的重试次数（不含首次请求，默认 3，0 表示不重试）
     #[serde(default = "default_ai_retry_times")]
     pub ai_retry_times: u32,
-    /// AI 单次合并提问的小题数量（单选/多选/判断/填空合并，默认 5，1 表示逐题提问）
-    #[serde(default = "default_ai_batch_size")]
-    pub ai_batch_size: u32,
     // SiliconFlow
     #[serde(default)]
     pub siliconflow_key: String,
@@ -135,9 +132,6 @@ fn default_ai_interval() -> u32 {
 fn default_ai_retry_times() -> u32 {
     3
 }
-fn default_ai_batch_size() -> u32 {
-    5
-}
 fn default_sf_model() -> String {
     "deepseek-ai/DeepSeek-R1".to_string()
 }
@@ -185,7 +179,6 @@ impl Default for AppConfig {
             ai_proxy: String::new(),
             ai_min_interval: default_ai_interval(),
             ai_retry_times: default_ai_retry_times(),
-            ai_batch_size: default_ai_batch_size(),
             siliconflow_key: String::new(),
             siliconflow_model: default_sf_model(),
             siliconflow_endpoint: default_sf_endpoint(),
